@@ -44,6 +44,11 @@ public:
     void ScrollViewDown(const Buffer& buffer,size_t count); //c-e
     void ScrollViewUp(const Buffer& buffer,size_t count); //c-y
 
+    //用于 d/c/y 里的 w/W 特例:
+    //返回执行 [count]w 或 [count]W 后是否真的找到了下一个 word 起点.
+    //如果没有找到(回退到文件最后字符), 操作符的范围需要扩展到行尾.
+    bool HasNextWordStart(const Buffer& buffer, Motion motion, std::size_t count) const;
+
 private:
     void MoveLeft(const Buffer& buffer, size_t count);
     void MoveRight(const Buffer& buffer, size_t count);

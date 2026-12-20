@@ -221,6 +221,16 @@ void Buffer::EraseLine(std::size_t row) {
     modified_ = true;
 }
 
+void Buffer::InsertLine(std::size_t row, std::string value) {
+    if (row > lines_.size()) {
+        row = lines_.size();
+    }
+
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(row),
+                  std::move(value));
+    modified_ = true;
+}
+
 bool Buffer::ShouldWriteTrailingNewline() const {
     /*
     规则来源: README 的 :write 一节.

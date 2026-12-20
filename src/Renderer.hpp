@@ -15,9 +15,12 @@ Renderer把Buffer中的内容、Window中的可见区域和Editor的状态拼成
 namespace sjtu {
 
 struct RenderState {
-    //绘制底部一行所需的状态,command_不包含冒号,message_保存提示或错误信息
+    //绘制底部一行所需的状态.
+    //command_保存命令行或搜索框里的文本;
+    //command_prefix_是它的前缀: 命令行是":", 向前搜索是"/", 向后搜索是"?".
     Mode mode_{Mode::Normal};
     std::string command_;
+    std::string command_prefix_{":"};
     std::string message_;
 };
 

@@ -599,6 +599,14 @@ void Window::MoveWord(const Buffer& buffer, Motion motion, std::size_t count) {
     SetCursor(buffer, target, false);
 }
 
+bool Window::HasNextWordStart(const Buffer& buffer, Motion motion,
+                              std::size_t count) const {
+    const bool big_word = (motion == Motion::BigWordForward);
+    const WordPositions positions = CollectWordPositions(buffer, big_word);
+    Position ignored;
+    return FindNextPosition(positions.starts, cursor_, count, ignored);
+}
+
 // ===== zt / zz / zb: 只调整视口顶部,不移动光标 =====
 
 void Window::ScrollTop() {

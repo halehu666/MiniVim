@@ -4,7 +4,9 @@
 #include <cctype>
 #include <exception>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace sjtu {
 
@@ -31,6 +33,177 @@ bool IsCommandPrefix(const std::string& input, const std::string& full) {
     return !input.empty() &&
            full.size() >= input.size() &&
            full.compare(0, input.size(), input) == 0;
+}
+
+// ===== 操作符(d/c/y)和粘贴共用的文本范围工具 =====
+
+bool IsBlankChar(char value) {
+    return value == ' ' || value == '\t';
+}
+
+bool IsBlankText(std::string_view text) {
+    for (char value : text) {
+        if (!IsBlankChar(value)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+//行内第一个非空白字符; 整行都是空白时返回最后一个字符.
+std::size_t FirstNonBlankColumn(const std::string& line) {
+    if (line.empty()) {
+        return 0;
+    }
+    std::size_t column = 0;
+    while (column < line.size() && IsBlankChar(line[column])) {
+        ++column;
+    }
+    return column == line.size() ? line.size() - 1 : column;
+}
+
+//一次操作的范围. start 是文本顺序中较早的位置, end 是较晚的位置.
+struct TextRange {
+    Position start;
+    Position end;
+    bool linewise{false};
+    bool inclusive{false};
+};
+
+//字符级范围右端点的"后一个位置"(用于 substr 和删除).
+std::size_t RangeEndColumn(const Buffer& buffer, const TextRange& range) {
+    const std::string& line = buffer.GetLineAt(range.end.row_);
+    std::size_t column = range.end.column_;
+    if (range.inclusive && !line.empty()) {
+        ++column;
+    }
+    return std::min(column, line.size());
+}
+
+//字符级范围是否为空. 空范围执行 d/y 无效果, 执行 c 会直接进入 Insert.
+bool RangeIsEmpty(const Buffer& buffer, const TextRange& range) {
+    if (range.linewise) {
+        return false;
+    }
+    if (range.start.row_ != range.end.row_) {
+        return false;
+    }
+    const std::string& line = buffer.GetLineAt(range.start.row_);
+    if (line.empty()) {
+        return true;
+    }
+    return range.start.column_ >= RangeEndColumn(buffer, range);
+}
+
+//提取范围的文本. 行级范围用 '\n' 分隔各行; 字符级范围保留跨行时的换行.
+std::string ExtractRangeText(const Buffer& buffer, const TextRange& range) {
+    if (range.linewise) {
+        std::string text;
+        for (std::size_t row = range.start.row_; row <= range.end.row_; ++row) {
+            if (row != range.start.row_) {
+                text.push_back('\n');
+            }
+            text += buffer.GetLineAt(row);
+        }
+        return text;
+    }
+
+    if (RangeIsEmpty(buffer, range)) {
+        return {};
+    }
+
+    const std::size_t end_column = RangeEndColumn(buffer, range);
+    const std::string& start_line = buffer.GetLineAt(range.start.row_);
+
+    if (range.start.row_ == range.end.row_) {
+        return start_line.substr(range.start.column_,
+                                 end_column - range.start.column_);
+    }
+
+    std::string text = start_line.substr(range.start.column_);
+    for (std::size_t row = range.start.row_ + 1; row < range.end.row_; ++row) {
+        text.push_back('\n');
+        text += buffer.GetLineAt(row);
+    }
+    text.push_back('\n');
+    text += buffer.GetLineAt(range.end.row_).substr(0, end_column);
+    return text;
+}
+
+//删除字符级范围. 跨行时把首尾两行拼起来并删掉中间行.
+void DeleteCharRange(Buffer& buffer, const TextRange& range) {
+    if (range.linewise || RangeIsEmpty(buffer, range)) {
+        return;
+    }
+
+    const std::size_t end_column = RangeEndColumn(buffer, range);
+    const std::size_t start_row = range.start.row_;
+    const std::size_t end_row = range.end.row_;
+
+    if (start_row == end_row) {
+        std::string line = buffer.GetLineAt(start_row);
+        line = line.substr(0, range.start.column_) + line.substr(end_column);
+        buffer.SetLine(start_row, std::move(line));
+        return;
+    }
+
+    std::string merged = buffer.GetLineAt(start_row).substr(0, range.start.column_) +
+                         buffer.GetLineAt(end_row).substr(end_column);
+    buffer.SetLine(start_row, std::move(merged));
+
+    for (std::size_t row = end_row + 1; row > start_row + 1; --row) {
+        buffer.EraseLine(row - 1);
+    }
+}
+
+//删除整行范围, 并返回删除后光标应该所在的位置.
+Position DeleteLineRange(Buffer& buffer, std::size_t first, std::size_t last) {
+    for (std::size_t row = last + 1; row > first; --row) {
+        buffer.EraseLine(row - 1);
+    }
+
+    const std::size_t row = std::min(first, buffer.GetLineCount() - 1);
+    return {row, FirstNonBlankColumn(buffer.GetLineAt(row))};
+}
+
+//把整行范围替换成一个空行, 供 cc/c{motion} 进入 Insert 使用.
+Position ChangeLineRange(Buffer& buffer, std::size_t first, std::size_t last) {
+    buffer.SetLine(first, "");
+    for (std::size_t row = last; row > first; --row) {
+        buffer.EraseLine(row);
+    }
+    return {first, 0};
+}
+
+//d 的课程特例: 字符级范围跨行时, 如果起点前只有空白、终点后没有非空白,
+//整条删除会退化成行级删除.
+bool ShouldAutoLinewise(const Buffer& buffer, const TextRange& range) {
+    if (range.linewise || range.start.row_ == range.end.row_) {
+        return false;
+    }
+
+    const std::string& start_line = buffer.GetLineAt(range.start.row_);
+    if (!IsBlankText(std::string_view(start_line).substr(0, range.start.column_))) {
+        return false;
+    }
+
+    const std::string& end_line = buffer.GetLineAt(range.end.row_);
+    const std::size_t end_column = RangeEndColumn(buffer, range);
+    return IsBlankText(std::string_view(end_line).substr(
+        std::min(end_column, end_line.size())));
+}
+
+//把字符串按 '\n' 切成多行, 保留空字符串行.
+std::vector<std::string> SplitLines(const std::string& text) {
+    std::vector<std::string> lines(1);
+    for (char value : text) {
+        if (value == '\n') {
+            lines.emplace_back();
+        } else {
+            lines.back().push_back(value);
+        }
+    }
+    return lines;
 }
 
 } // namespace
@@ -66,6 +239,7 @@ void Editor::RefreshScreen() {
     RenderState st;
     st.mode_ = mode_;
     st.command_ = command_;
+    st.command_prefix_ = mode_ == Mode::Search ? (search_backward_ ? "?" : "/") : ":";
     st.message_ = message_;
 
     std::string frame = renderer_.Render(buffer_, window_, st);
@@ -81,6 +255,10 @@ void Editor::ProcessKey(KeyEvent key) {
         return;
     }
 
+    if (mode_ == Mode::Search) {
+        HandleSearch(key);
+        return;
+    }
     if (mode_ == Mode::CommandLine) {
         HandleCommandLine(key);
         return;
@@ -181,7 +359,46 @@ void Editor::Execute(const EditorAction& action) {
 
     case ActionKind::ScrollViewUp:
         window_.ScrollViewUp(buffer_, action.count_);
-        return;    
+        return;
+
+    // ===== d/c/y 操作符 =====
+    case ActionKind::Delete:
+    case ActionKind::Change:
+    case ActionKind::Yank:
+        ExecuteOperator(action.kind_, action.motion_.value(),
+                        action.count_, action.has_count_);
+        return;
+
+    case ActionKind::DeleteLine:
+    case ActionKind::ChangeLine:
+    case ActionKind::YankLine:
+        ExecuteLineOperator(action.kind_, action.count_);
+        return;
+
+    case ActionKind::PutAfter:
+        PutRegister(false, action.count_);
+        return;
+
+    case ActionKind::PutBefore:
+        PutRegister(true, action.count_);
+        return;
+
+    // ===== 搜索 =====
+    case ActionKind::EnterSearchForward:
+        StartSearch(false);
+        return;
+
+    case ActionKind::EnterSearchBackward:
+        StartSearch(true);
+        return;
+
+    case ActionKind::SearchNext:
+        RepeatSearch(false, action.count_);
+        return;
+
+    case ActionKind::SearchPrevious:
+        RepeatSearch(true, action.count_);
+        return;
     }
 }
 
@@ -546,6 +763,339 @@ void Editor::ToggleCase(std::size_t count) {
     }
 
     window_.SetCursor(buffer_, {pos.row_, target_column}, false);
+}
+
+void Editor::ExecuteOperator(ActionKind kind, Motion motion,
+                             std::size_t count, bool has_count) {
+    const Position origin = window_.GetCursor();
+    const std::size_t line_count = buffer_.GetLineCount();
+
+    // cw/cW: 光标在非空白字符上时, 等价于 ce/cE.
+    if (kind == ActionKind::Change &&
+        (motion == Motion::WordForward || motion == Motion::BigWordForward)) {
+        const std::string& line = buffer_.GetLineAt(origin.row_);
+        if (origin.column_ < line.size() && !IsBlankChar(line[origin.column_])) {
+            motion = motion == Motion::WordForward
+                         ? Motion::WordEnd
+                         : Motion::BigWordEnd;
+        }
+    }
+
+    // motion 失败时整条命令取消.
+    if (motion == Motion::Down && origin.row_ + 1 >= line_count) {
+        return;
+    }
+    if (motion == Motion::Up && origin.row_ == 0) {
+        return;
+    }
+    if (motion == Motion::LineEnd && origin.row_ + 1 == line_count && count > 1) {
+        return;
+    }
+
+    // 计算 motion 的目标位置. 标准移动直接借用一个 Window 副本模拟,
+    // 真正光标先不动; 只有范围确定后才更新文本和光标.
+    Position target;
+    if (motion == Motion::Right) {
+        const std::string& line = buffer_.GetLineAt(origin.row_);
+        target = {origin.row_, std::min(origin.column_ + count, line.size())};
+    } else if (motion == Motion::Left) {
+        target = {origin.row_, origin.column_ > count ? origin.column_ - count : 0};
+    } else {
+        Window moved = window_;
+        moved.ApplyMotion(buffer_, motion, count, has_count);
+        target = moved.GetCursor();
+    }
+
+    const bool linewise = motion == Motion::Down || motion == Motion::Up ||
+                          motion == Motion::FileStart || motion == Motion::FileEnd;
+    const bool inclusive = motion == Motion::LineEnd ||
+                           motion == Motion::WordEnd || motion == Motion::BigWordEnd;
+    const bool word_forward = motion == Motion::WordForward ||
+                              motion == Motion::BigWordForward;
+
+    auto make_range = [&]() {
+        TextRange range;
+        if (origin < target) {
+            range.start = origin;
+            range.end = target;
+        } else {
+            range.start = target;
+            range.end = origin;
+        }
+        range.linewise = linewise;
+        range.inclusive = inclusive;
+        return range;
+    };
+
+    TextRange range = make_range();
+
+    // w/W 的行尾特例: 范围不包含换行符.
+    // 这个规则要先于 d 的自动行级转换, 否则 "\"a\" + 空行" 上的 dw
+    // 会被错误地变成整行删除.
+    if (!range.linewise && word_forward) {
+        Position adjusted = target;
+        if (!window_.HasNextWordStart(buffer_, motion, count)) {
+            adjusted = {target.row_, buffer_.GetLineAt(target.row_).size()};
+        } else if (target.row_ > origin.row_ &&
+                   !IsBlankText(buffer_.GetLineAt(target.row_ - 1))) {
+            adjusted = {target.row_ - 1,
+                        buffer_.GetLineAt(target.row_ - 1).size()};
+        }
+        target = adjusted;
+        range = make_range();
+    }
+
+    // d 的自动行级特例: 字符级范围跨行时, 可能转成整行删除.
+    if (kind == ActionKind::Delete && ShouldAutoLinewise(buffer_, range)) {
+        range.linewise = true;
+        range.inclusive = false;
+    }
+
+    // ===== 行级范围 =====
+    if (range.linewise) {
+        const std::string text = ExtractRangeText(buffer_, range);
+
+        if (kind == ActionKind::Delete) {
+            unnamed_register_ = {text, true};
+            const Position next =
+                DeleteLineRange(buffer_, range.start.row_, range.end.row_);
+            window_.SetCursor(buffer_, next, false);
+            return;
+        }
+
+        if (kind == ActionKind::Change) {
+            unnamed_register_ = {text, true};
+            const Position next =
+                ChangeLineRange(buffer_, range.start.row_, range.end.row_);
+            EnterInsert(next);
+            return;
+        }
+
+        // y: 范围起点就是光标最终位置.
+        unnamed_register_ = {text, true};
+        window_.SetCursor(buffer_, range.start, false);
+        return;
+    }
+
+    // ===== 字符级范围 =====
+    const bool empty = RangeIsEmpty(buffer_, range);
+
+    if (kind == ActionKind::Delete) {
+        if (empty) {
+            return;
+        }
+        const std::string text = ExtractRangeText(buffer_, range);
+        unnamed_register_ = {text, false};
+        DeleteCharRange(buffer_, range);
+        window_.SetCursor(buffer_, range.start, false);
+        return;
+    }
+
+    if (kind == ActionKind::Change) {
+        if (!empty) {
+            const std::string text = ExtractRangeText(buffer_, range);
+            unnamed_register_ = {text, false};
+            DeleteCharRange(buffer_, range);
+        }
+        EnterInsert(empty ? origin : range.start);
+        return;
+    }
+
+    // y: 空范围不覆盖寄存器, 也不移动光标.
+    if (empty) {
+        return;
+    }
+    const std::string text = ExtractRangeText(buffer_, range);
+    unnamed_register_ = {text, false};
+    window_.SetCursor(buffer_, range.start, false);
+}
+
+void Editor::ExecuteLineOperator(ActionKind kind, std::size_t count) {
+    const Position origin = window_.GetCursor();
+    const std::size_t last =
+        std::min(origin.row_ + count - 1, buffer_.GetLineCount() - 1);
+
+    TextRange range;
+    range.start = origin;
+    range.end = {last, 0};
+    range.linewise = true;
+
+    const std::string text = ExtractRangeText(buffer_, range);
+
+    if (kind == ActionKind::YankLine) {
+        unnamed_register_ = {text, true};
+        return;
+    }
+
+    unnamed_register_ = {text, true};
+
+    if (kind == ActionKind::DeleteLine) {
+        const Position next = DeleteLineRange(buffer_, origin.row_, last);
+        window_.SetCursor(buffer_, next, false);
+        return;
+    }
+
+    const Position next = ChangeLineRange(buffer_, origin.row_, last);
+    EnterInsert(next);
+}
+
+void Editor::PutRegister(bool before, std::size_t count) {
+    if (!unnamed_register_.linewise && unnamed_register_.text.empty()) {
+        return;
+    }
+
+    const Position pos = window_.GetCursor();
+
+    // 行级粘贴: 逐行插入 register 保存的行.
+    if (unnamed_register_.linewise) {
+        const std::vector<std::string> base = SplitLines(unnamed_register_.text);
+        const std::size_t first_row = before ? pos.row_ : pos.row_ + 1;
+        std::size_t inserted = 0;
+
+        for (std::size_t repeat = 0; repeat < count; ++repeat) {
+            for (const std::string& line : base) {
+                buffer_.InsertLine(first_row + inserted, line);
+                ++inserted;
+            }
+        }
+
+        const std::size_t cursor_column =
+            FirstNonBlankColumn(buffer_.GetLineAt(first_row));
+        window_.SetCursor(buffer_, {first_row, cursor_column}, false);
+        return;
+    }
+
+    // 字符级粘贴: 先重复 count 次, 再按光标之前/之后插入.
+    std::string text;
+    for (std::size_t repeat = 0; repeat < count; ++repeat) {
+        text += unnamed_register_.text;
+    }
+
+    const std::string& line = buffer_.GetLineAt(pos.row_);
+    const std::size_t insert_column =
+        before ? pos.column_
+               : (line.empty() ? 0 : std::min(pos.column_ + 1, line.size()));
+
+    const std::string prefix = line.substr(0, insert_column);
+    const std::string suffix = line.substr(insert_column);
+    const std::vector<std::string> parts = SplitLines(text);
+
+    if (parts.size() == 1) {
+        buffer_.SetLine(pos.row_, prefix + parts[0] + suffix);
+        window_.SetCursor(
+            buffer_, {pos.row_, insert_column + parts[0].size() - 1}, false);
+        return;
+    }
+
+    buffer_.SetLine(pos.row_, prefix + parts[0]);
+    for (std::size_t i = 1; i < parts.size(); ++i) {
+        std::string value = parts[i];
+        if (i + 1 == parts.size()) {
+            value += suffix;
+        }
+        buffer_.InsertLine(pos.row_ + i, std::move(value));
+    }
+
+    const std::size_t last_row = pos.row_ + parts.size() - 1;
+    const std::size_t last_column =
+        parts.back().empty() ? 0 : parts.back().size() - 1;
+    window_.SetCursor(buffer_, {last_row, last_column}, false);
+}
+
+// ===================== 搜索 / ? n N =====================
+
+void Editor::StartSearch(bool backward) {
+    mode_ = Mode::Search;
+    search_backward_ = backward;
+    command_.clear();
+    message_.clear();
+}
+
+void Editor::HandleSearch(KeyEvent key) {
+    if (key.code_ == KeyCode::Escape) {
+        mode_ = Mode::Normal;
+        command_.clear();
+        return;
+    }
+    if (key.code_ == KeyCode::Enter) {
+        ExecuteSearch();
+        return;
+    }
+    // 搜索框只接受可打印 ASCII, 其余控制键忽略.
+    if (key.code_ == KeyCode::Character && IsPrintable(key.value_)) {
+        command_ += key.value_;
+    }
+}
+
+void Editor::ExecuteSearch() {
+    const std::string query = command_;
+    const bool backward = search_backward_;
+
+    command_.clear();
+    mode_ = Mode::Normal;
+
+    if (!query.empty()) {
+        last_search_ = query;
+        last_search_backward_ = backward;
+    } else {
+        if (last_search_.empty()) {
+            return;
+        }
+        last_search_backward_ = backward;
+    }
+
+    PerformSearch(last_search_, backward, 1);
+}
+
+void Editor::PerformSearch(const std::string& query, bool backward,
+                           std::size_t count) {
+    if (query.empty()) {
+        return;
+    }
+
+    // 收集所有行的所有字面匹配起点, 允许重叠.
+    std::vector<Position> matches;
+    for (std::size_t row = 0; row < buffer_.GetLineCount(); ++row) {
+        const std::string& line = buffer_.GetLineAt(row);
+        std::size_t pos = 0;
+        while ((pos = line.find(query, pos)) != std::string::npos) {
+            matches.push_back({row, pos});
+            ++pos;
+        }
+    }
+
+    if (matches.empty()) {
+        return;
+    }
+
+    const std::size_t match_count = matches.size();
+    const std::size_t offset = (count - 1) % match_count;
+    Position target;
+
+    if (!backward) {
+        auto it = std::upper_bound(matches.begin(), matches.end(),
+                                   window_.GetCursor());
+        const std::size_t index =
+            static_cast<std::size_t>(it - matches.begin());
+        target = matches[(index + offset) % match_count];
+    } else {
+        auto it = std::lower_bound(matches.begin(), matches.end(),
+                                   window_.GetCursor());
+        const std::size_t index =
+            static_cast<std::size_t>(it - matches.begin());
+        target = matches[(index + match_count - 1 - offset) % match_count];
+    }
+
+    window_.SetCursor(buffer_, target, false);
+}
+
+void Editor::RepeatSearch(bool reverse, std::size_t count) {
+    if (last_search_.empty()) {
+        return;
+    }
+    const bool backward =
+        reverse ? !last_search_backward_ : last_search_backward_;
+    PerformSearch(last_search_, backward, count);
 }
 
 // ===================== Command-line 模式与文件操作 =====================

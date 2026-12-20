@@ -39,11 +39,12 @@ struct Viewport {
     size_t columns_{1};
 };
 
-//分别表示普通模式、插入模式和冒号命令行模式
+//分别表示普通模式、插入模式、命令行模式和搜索输入模式
 enum class Mode {
     Normal,
     Insert,
     CommandLine,
+    Search,
 };
 
 //Normal模式里所有"只改变光标/视口、不直接修改文本"的移动.

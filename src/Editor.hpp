@@ -7,7 +7,8 @@ Advanced 第一批补充:
 1. 接收带 count 的 EditorAction;
 2. 新增 J/r/~/x/X 等简单编辑动作的实现入口;
 3. 补全 :w :q :wq :e 以及 ! 和可选文件名参数的处理;
-4. 增加 unnamed register,为以后实现 p/P 做准备(x/X 会写入它).
+4. 增加 unnamed register, 并实现 d/c/y 操作符和 p/P 粘贴;
+5. 增加 / ? n N 搜索.
 */
 #ifndef MINIVIM_EDITOR_HPP
 #define MINIVIM_EDITOR_HPP
@@ -54,6 +55,18 @@ private:
     void ExecuteCommandLine();
     void LeaveCommandLine();
 
+    // ===== 搜索 / ? n N =====
+    //进入搜索输入模式, 在底部输入要查找的字面串.
+    void StartSearch(bool backward);
+    //搜索输入模式中的按键处理: 可打印字符追加, Enter 执行, Esc 取消.
+    void HandleSearch(KeyEvent key);
+    //提交当前搜索框中的字符串.
+    void ExecuteSearch();
+    //从当前光标开始按方向查找第 count 个匹配.
+    void PerformSearch(const std::string& query, bool backward, std::size_t count);
+    // n/N: 重复上一次搜索; reverse 表示反转上次方向.
+    void RepeatSearch(bool reverse, std::size_t count);
+
     //保存当前 Buffer. path 为空表示保存到当前文件名; 非空表示保存到 path.
     //失败时写入 message_ 并返回 false.
     bool SaveBuffer(const std::filesystem::path& path = {});
@@ -70,12 +83,22 @@ private:
     //[count]~: 翻转当前行内最多 count 个字符的大小写.
     void ToggleCase(std::size_t count);
 
+    // ===== d/c/y 操作符 =====
+    //kind 是 Delete(删除)/Change(修改)/Yank(复制).
+    //motion 和 count 决定操作范围.
+    void ExecuteOperator(ActionKind kind, Motion motion,
+                         std::size_t count, bool has_count);
+    //dd / cc / yy: 连续两次 operator, 范围是整行.
+    void ExecuteLineOperator(ActionKind kind, std::size_t count);
+    //p/P: 把 unnamed register 粘贴到当前行之后/之前.
+    void PutRegister(bool before, std::size_t count);
+
     //用 path 的内容替换当前 Buffer,并重置光标/视口.
     //用于 :e / :e! 以及重新加载当前文件.
     bool LoadBuffer(const std::filesystem::path& path);
 
     //一个寄存器的简化记录: 文本内容 + 是否为行级内容.
-    //本批只实现 x/X, 它们写入字符级内容; 行级字段为以后 d/dd/y/yy/p/P 预留.
+    //d/c/y/x/X 会写入它, p/P 会读取它.
     struct RegisterEntry {
         std::string text;
         bool linewise{false};
@@ -88,11 +111,16 @@ private:
     NormalModeParser normal_parser_; //把Normal模式的按键转换成EditorAction
 
     Mode mode_{Mode::Normal}; //当前编辑模式
-    std::string command_; //命令行模式下已经输入的内容,不含开头的冒号
+    std::string command_; //命令行/搜索模式下已经输入的内容
     std::string message_; //底部的提示或错误信息
     bool running_{true}; //设为false后结束主循环
 
-    //未命名寄存器. x/X 会写入它; 以后实现 p/P 时直接从这里读取.
+    //搜索状态.
+    bool search_backward_{false};      //本次搜索输入的方向: false=向前, true=向后
+    std::string last_search_;          //上一次提交的搜索串
+    bool last_search_backward_{false}; //上一次搜索的方向
+
+    //未命名寄存器. d/c/y/x/X 写入, p/P 读取.
     RegisterEntry unnamed_register_;
 };
 

@@ -36,7 +36,23 @@ enum class ActionKind {
     ScrollCenter,       // zz: 当前行放到窗口中间
     ScrollBottom,       // zb: 当前行放到窗口最下方
     ScrollViewDown,
-    ScrollViewUp
+    ScrollViewUp,
+
+    // ===== 操作符(operator) =====
+    Delete,             // d{motion}
+    Change,             // c{motion}
+    Yank,               // y{motion}
+    DeleteLine,         // dd
+    ChangeLine,         // cc
+    YankLine,           // yy / Y
+    PutAfter,           // p
+    PutBefore,          // P
+
+    // ===== 搜索 =====
+    EnterSearchForward, // /
+    EnterSearchBackward,// ?
+    SearchNext,         // n
+    SearchPrevious      // N
 };
 
 //EditorAction是在NormalMode下我们的Editor真正收到的指令.
@@ -103,13 +119,36 @@ private:
     //注意: 必须在动作真正完成时调用,不能数字还没输完就清空 count.
     EditorAction MakeAction(ActionKind kind, std::optional<Motion> motion = std::nullopt);
 
+    //用显式给出的 count 打包动作. 操作符两侧 count 相乘后用它.
+    EditorAction MakeExplicitAction(ActionKind kind, std::optional<Motion> motion,
+                                    std::size_t count, bool has_count);
+
     //两个辅助函数,从motion/actionkind直接生成对应editoraction.
     EditorAction GenerateMotion(Motion motion);
     EditorAction GenerateCommand(ActionKind kind);
 
-    //取消正在进行的解析: 清空 count 和前缀.
-    //用于 Esc、非法前缀组合等.
+    //处理 d/c/y 已经按下、正在等待 motion 的状态.
+    EditorAction FeedOperator(KeyEvent key);
+    //把待执行的 operator 和刚输入的 motion 组合成完整动作.
+    EditorAction EmitOperatorMotion(Motion motion);
+    //dd / cc / yy: 连续按两次相同 operator, 范围强制为整行.
+    EditorAction EmitDoubledOperator();
+
+    //取消正在进行的解析: 清空 count、前缀和待执行的 operator.
     void Cancel();
+
+    // operator 也有自己的 count. 例如:
+    //   2d3w -> d 前面的2和 motion 前面的3相乘, 共6个w.
+    //   2dd  -> count 为2行.
+    enum class PendingOperator {
+        None,
+        Delete,
+        Change,
+        Yank,
+    };
+    PendingOperator pending_operator_{PendingOperator::None};
+    std::size_t operator_count_{1};
+    bool operator_has_count_{false};
 
     //当前累计的数字.count_ == 0 表示还没有输入 count.
     //这样设计是因为合法 count 至少是1, 0 只在"没有 count"时作为 0 移动命令处理.

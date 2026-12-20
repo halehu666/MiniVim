@@ -26,29 +26,154 @@ std::size_t AppendCountDigit(std::size_t current, std::size_t digit) {
     return next > CountMax ? CountMax : next;
 }
 
+//operator 前面的 count 和 motion 前面的 count 相乘, 并做上限饱和.
+std::size_t MultiplyCount(std::size_t left, std::size_t right) {
+    if (left > CountMax / right) {
+        return CountMax;
+    }
+    return left * right;
+}
+
 } // namespace
 
-EditorAction NormalModeParser::MakeAction(ActionKind kind, std::optional<Motion> motion) {
+EditorAction NormalModeParser::MakeExplicitAction(ActionKind kind,
+                                                   std::optional<Motion> motion,
+                                                   std::size_t count,
+                                                   bool has_count) {
     EditorAction action;
     action.kind_ = kind;
     action.motion_ = motion;
+    action.count_ = count == 0 ? 1 : count;
+    action.has_count_ = has_count;
 
-    //没有输入 count 时默认执行一次.
-    action.count_ = count_ == 0 ? 1 : count_;
-    action.has_count_ = count_ != 0;
-
-    //动作已经生成,解析状态回到初始.
+    //动作已经生成, 所有解析状态回到初始.
     count_ = 0;
     prefix_ = Prefix::None;
+    pending_operator_ = PendingOperator::None;
+    operator_count_ = 1;
+    operator_has_count_ = false;
     return action;
+}
+
+EditorAction NormalModeParser::MakeAction(ActionKind kind, std::optional<Motion> motion) {
+    return MakeExplicitAction(kind, motion,
+                              count_ == 0 ? 1 : count_,
+                              count_ != 0);
 }
 
 void NormalModeParser::Cancel() {
     count_ = 0;
     prefix_ = Prefix::None;
+    pending_operator_ = PendingOperator::None;
+    operator_count_ = 1;
+    operator_has_count_ = false;
+}
+
+EditorAction NormalModeParser::FeedOperator(KeyEvent key) {
+    //此时已经按下了 d/c/y, 正在等待它后面的 motion.
+
+    // g 前缀可以接 gg / ge / gE.
+    if (prefix_ == Prefix::G) {
+        if (key.code_ == KeyCode::Character) {
+            if (key.value_ == 'g') return EmitOperatorMotion(Motion::FileStart);
+            if (key.value_ == 'e') return EmitOperatorMotion(Motion::WordEndBackward);
+            if (key.value_ == 'E') return EmitOperatorMotion(Motion::BigWordEndBackward);
+        }
+        Cancel();
+        return {};
+    }
+
+    if (key.code_ == KeyCode::Escape || key.code_ != KeyCode::Character) {
+        Cancel();
+        return {};
+    }
+
+    const char value = key.value_;
+
+    //数字: 继续累积 motion 的 count. 单独按 0 是行首 motion.
+    if (value >= '0' && value <= '9') {
+        if (value == '0' && count_ == 0) {
+            return EmitOperatorMotion(Motion::LineStart);
+        }
+        if (count_ == 0) {
+            count_ = static_cast<std::size_t>(value - '0');
+        } else {
+            count_ = AppendCountDigit(count_, static_cast<std::size_t>(value - '0'));
+        }
+        return {};
+    }
+
+    if (value == 'g') {
+        prefix_ = Prefix::G;
+        return {};
+    }
+
+    // dd / cc / yy: 同一 operator 按两次, 变成整行操作.
+    if (value == 'd' || value == 'c' || value == 'y') {
+        if ((pending_operator_ == PendingOperator::Delete && value == 'd') ||
+            (pending_operator_ == PendingOperator::Change && value == 'c') ||
+            (pending_operator_ == PendingOperator::Yank && value == 'y')) {
+            return EmitDoubledOperator();
+        }
+        Cancel();
+        return {};
+    }
+
+    switch (value) {
+    case 'h': return EmitOperatorMotion(Motion::Left);
+    case 'j': return EmitOperatorMotion(Motion::Down);
+    case 'k': return EmitOperatorMotion(Motion::Up);
+    case 'l': return EmitOperatorMotion(Motion::Right);
+    case '^': return EmitOperatorMotion(Motion::FirstNonBlank);
+    case '$': return EmitOperatorMotion(Motion::LineEnd);
+    case 'G': return EmitOperatorMotion(Motion::FileEnd);
+    case 'w': return EmitOperatorMotion(Motion::WordForward);
+    case 'e': return EmitOperatorMotion(Motion::WordEnd);
+    case 'b': return EmitOperatorMotion(Motion::WordBackward);
+    case 'W': return EmitOperatorMotion(Motion::BigWordForward);
+    case 'E': return EmitOperatorMotion(Motion::BigWordEnd);
+    case 'B': return EmitOperatorMotion(Motion::BigWordBackward);
+    default:
+        Cancel();
+        return {};
+    }
+}
+
+EditorAction NormalModeParser::EmitOperatorMotion(Motion motion) {
+    const std::size_t motion_count = count_ == 0 ? 1 : count_;
+    const std::size_t total = MultiplyCount(operator_count_, motion_count);
+    const bool has_count = operator_has_count_ || count_ != 0;
+
+    ActionKind kind = ActionKind::Delete;
+    if (pending_operator_ == PendingOperator::Change) {
+        kind = ActionKind::Change;
+    } else if (pending_operator_ == PendingOperator::Yank) {
+        kind = ActionKind::Yank;
+    }
+
+    return MakeExplicitAction(kind, motion, total, has_count);
+}
+
+EditorAction NormalModeParser::EmitDoubledOperator() {
+    const std::size_t total =
+        MultiplyCount(operator_count_, count_ == 0 ? 1 : count_);
+    const bool has_count = operator_has_count_ || count_ != 0;
+
+    ActionKind kind = ActionKind::DeleteLine;
+    if (pending_operator_ == PendingOperator::Change) {
+        kind = ActionKind::ChangeLine;
+    } else if (pending_operator_ == PendingOperator::Yank) {
+        kind = ActionKind::YankLine;
+    }
+
+    return MakeExplicitAction(kind, std::nullopt, total, has_count);
 }
 
 EditorAction NormalModeParser::Feed(KeyEvent key) {
+    if (pending_operator_ != PendingOperator::None) {
+        return FeedOperator(key);
+    }
+
     /*
     Feed 的工作方式是"先攒, 凑齐了再交出去".
 
@@ -223,6 +348,41 @@ EditorAction NormalModeParser::Feed(KeyEvent key) {
     case 'X': return GenerateCommand(ActionKind::DeleteCharBefore);
     case '~': return GenerateCommand(ActionKind::ToggleCase);
     case 'J': return GenerateCommand(ActionKind::JoinLines);
+
+    // ===== 操作符: d/c/y 先进入 pending 状态, 等 motion =====
+    case 'd':
+        pending_operator_ = PendingOperator::Delete;
+        operator_count_ = count_ == 0 ? 1 : count_;
+        operator_has_count_ = count_ != 0;
+        count_ = 0;
+        return {};
+    case 'c':
+        pending_operator_ = PendingOperator::Change;
+        operator_count_ = count_ == 0 ? 1 : count_;
+        operator_has_count_ = count_ != 0;
+        count_ = 0;
+        return {};
+    case 'y':
+        pending_operator_ = PendingOperator::Yank;
+        operator_count_ = count_ == 0 ? 1 : count_;
+        operator_has_count_ = count_ != 0;
+        count_ = 0;
+        return {};
+
+    // D/C 等价于 d$/c$; Y 等价于 yy.
+    case 'D': return MakeAction(ActionKind::Delete, Motion::LineEnd);
+    case 'C': return MakeAction(ActionKind::Change, Motion::LineEnd);
+    case 'Y': return MakeAction(ActionKind::YankLine);
+
+    // 粘贴操作.
+    case 'p': return MakeAction(ActionKind::PutAfter);
+    case 'P': return MakeAction(ActionKind::PutBefore);
+
+    // 搜索.
+    case '/': return MakeAction(ActionKind::EnterSearchForward);
+    case '?': return MakeAction(ActionKind::EnterSearchBackward);
+    case 'n': return MakeAction(ActionKind::SearchNext);
+    case 'N': return MakeAction(ActionKind::SearchPrevious);
     default:
         break;
     }

@@ -50,8 +50,8 @@ std::string Renderer::Render(const Buffer& buffer, const Window& window, const R
     }
 
     std::string bottom;
-    if (state.mode_ == Mode::CommandLine) {
-        bottom = ":" + state.command_;
+    if (state.mode_ == Mode::CommandLine || state.mode_ == Mode::Search) {
+        bottom = state.command_prefix_ + state.command_;
     } else if (!state.message_.empty()) {
         bottom = state.message_;
     } else if (state.mode_ == Mode::Insert) {
@@ -63,9 +63,10 @@ std::string Renderer::Render(const Buffer& buffer, const Window& window, const R
 
     std::size_t cursor_row{0};
     std::size_t cursor_column{0};
-    if(state.mode_ == Mode::CommandLine){
+    if(state.mode_ == Mode::CommandLine || state.mode_ == Mode::Search){
         cursor_row = viewport.rows_ + 1;
-        cursor_column = std::min(state.command_.size() + 2, width);
+        cursor_column = std::min(
+            state.command_prefix_.size() + state.command_.size() + 1, width);
     }
     else{
         auto cursor = window.GetCursor();

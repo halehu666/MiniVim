@@ -49,6 +49,9 @@ public:
     void SetLine(std::size_t row, std::string value);
     //删除一整行; 如果删完后没有任何行, 自动补回一个空行, 维持 lines_ 非空的不变量.
     void EraseLine(std::size_t row);
+    //在 row 前插入一整行; row 可以等于行数(表示追加到末尾).
+    //p/P 的行级粘贴和字符级粘贴跨行时会用到.
+    void InsertLine(std::size_t row, std::string value);
 
 private:
     //把当前内容写进 path. trailing_newline 表示最后一行后是否输出换行.
