@@ -24,10 +24,17 @@ public:
 
     //执行一个移动命令.
     //count: 命令的重复次数/目标行号,由 Command 解析器给出,默认1.
-    //has_count: 用户是否真的输入了数字前缀. 目前只有 G 需要区分:
+    //has_count: 用户是否真的输入了数字前缀. 目前 G 和 % 需要区分:
     //    G(无count) -> 最后一行; [count]G -> 第count行.
+    //    %(无count) -> 括号匹配; [count]% -> 按百分比跳行.
     void ApplyMotion(const Buffer& buffer, Motion motion,
                      std::size_t count = 1, bool has_count = false);
+
+    // % 的单独入口. 返回 false 表示这次 % 失败:
+    //   无 count: 当前行找不到括号, 或括号没有配对;
+    //   有 count: count 不在 1..100, 或目标行不合法.
+    // 失败时不会改动光标和视口.
+    bool TryPercent(const Buffer& buffer, std::size_t count, bool has_count);
 
     void EnsureCursorVisible(const Buffer& buffer);
 

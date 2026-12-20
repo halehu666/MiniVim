@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace sjtu {
@@ -49,6 +50,65 @@ std::size_t FirstNonBlankColumn(const std::string& line, bool skip_tab) {
         return line.size() - 1;
     }
     return i;
+}
+
+// ----- % 括号匹配用的字符判断 -----
+bool IsBracket(char value) {
+    switch (value) {
+    case '(':
+    case ')':
+    case '[':
+    case ']':
+    case '{':
+    case '}':
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsOpeningBracket(char value) {
+    return value == '(' || value == '[' || value == '{';
+}
+
+char PairedBracket(char value) {
+    switch (value) {
+    case '(': return ')';
+    case ')': return '(';
+    case '[': return ']';
+    case ']': return '[';
+    case '{': return '}';
+    case '}': return '{';
+    default: return value;
+    }
+}
+
+// 标记一行中哪些括号真正参与匹配.
+// 双引号内和反斜杠后的括号不算; 双引号状态每一行重新开始.
+std::vector<bool> ActiveBracketMask(const std::string& line) {
+    std::vector<bool> active(line.size(), false);
+    bool in_quote = false;
+
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char value = line[i];
+
+        // 反斜杠转义下一个字符, 所以下一个字符既不是引号也不是括号.
+        if (value == '\\') {
+            ++i;
+            continue;
+        }
+
+        if (value == '"') {
+            in_quote = !in_quote;
+            continue;
+        }
+
+        if (!in_quote && IsBracket(value)) {
+            active[i] = true;
+        }
+    }
+
+    return active;
 }
 
 //一个 Buffer 中所有 word 的起点和终点.
@@ -296,7 +356,136 @@ void Window::ApplyMotion(const Buffer& buffer, Motion motion,
     case Motion::BigWordEndBackward:
         MoveWord(buffer, motion, count);
         return;
+
+    // ---------- %: 括号匹配或按百分比跳转 ----------
+    case Motion::Percent:
+        TryPercent(buffer, count, has_count);
+        return;
     }
+}
+
+bool Window::TryPercent(const Buffer& buffer, std::size_t count, bool has_count) {
+    // ===== 有 count: 按百分比跳到第 ceil(count * N / 100) 行 =====
+    if (has_count) {
+        if (count < 1 || count > 100) {
+            return false;
+        }
+
+        const std::size_t line_count = buffer.GetLineCount();
+        if (line_count == 0) {
+            return false;
+        }
+
+        // 先拆成 N = 100 * q + r, 避免 count * N 直接溢出.
+        // ceil(count * N / 100) = count * q + ceil(count * r / 100).
+        const std::size_t quotient = line_count / 100;
+        const std::size_t remainder = line_count % 100;
+        const std::size_t target_line =
+            count * quotient + (count * remainder + 99) / 100;
+
+        if (target_line == 0 || target_line > line_count) {
+            return false;
+        }
+
+        // 列位置与 G 相同: 第一个非空白; 全空白停最后一个字符.
+        MoveToLine(buffer, target_line - 1, true);
+        return true;
+    }
+
+    // ===== 无 count: 括号匹配 =====
+    const std::string& line = buffer.GetLineAt(cursor_.row_);
+    const std::size_t begin = std::min(cursor_.column_, line.size());
+
+    // 当前行从光标开始向右找第一个括号, 包含光标所在字符.
+    std::size_t candidate = std::string::npos;
+    for (std::size_t i = begin; i < line.size(); ++i) {
+        if (IsBracket(line[i])) {
+            candidate = i;
+            break;
+        }
+    }
+    if (candidate == std::string::npos) {
+        return false;
+    }
+
+    // 候选括号如果在引号内或被反斜杠转义, 直接失败, 不继续找下一个.
+    const std::vector<bool> start_active = ActiveBracketMask(line);
+    if (!start_active[candidate]) {
+        return false;
+    }
+
+    const char start_value = line[candidate];
+    const bool forward = IsOpeningBracket(start_value);
+    const char open_value = forward ? start_value : PairedBracket(start_value);
+    const char close_value = forward ? PairedBracket(start_value) : start_value;
+
+    Position target;
+    bool found = false;
+    std::size_t depth = 1;
+
+    if (forward) {
+        // 从候选括号后面继续向后找同种括号.
+        for (std::size_t row = cursor_.row_;
+             row < buffer.GetLineCount() && !found; ++row) {
+            const std::string& current = buffer.GetLineAt(row);
+            const std::vector<bool> active = ActiveBracketMask(current);
+            const std::size_t first =
+                (row == cursor_.row_) ? candidate + 1 : 0;
+
+            for (std::size_t column = first; column < current.size(); ++column) {
+                if (!active[column]) {
+                    continue;
+                }
+
+                const char value = current[column];
+                if (value == open_value) {
+                    ++depth;
+                } else if (value == close_value) {
+                    --depth;
+                    if (depth == 0) {
+                        target = {row, column};
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        // 候选是右括号: 从它前面向前找同种左括号.
+        for (std::size_t row = cursor_.row_ + 1; row > 0 && !found;) {
+            --row;
+            const std::string& current = buffer.GetLineAt(row);
+            const std::vector<bool> active = ActiveBracketMask(current);
+            const std::size_t first =
+                (row == cursor_.row_) ? candidate : current.size();
+
+            for (std::size_t column = first; column > 0;) {
+                --column;
+                if (!active[column]) {
+                    continue;
+                }
+
+                const char value = current[column];
+                if (value == close_value) {
+                    ++depth;
+                } else if (value == open_value) {
+                    --depth;
+                    if (depth == 0) {
+                        target = {row, column};
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!found) {
+        return false;
+    }
+
+    SetCursor(buffer, target, false);
+    return true;
 }
 
 void Window::EnsureCursorVisible(const Buffer& buffer) {

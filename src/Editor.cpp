@@ -795,7 +795,15 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
     // 计算 motion 的目标位置. 标准移动直接借用一个 Window 副本模拟,
     // 真正光标先不动; 只有范围确定后才更新文本和光标.
     Position target;
-    if (motion == Motion::Right) {
+    if (motion == Motion::Percent) {
+        // % 可能失败(没有括号、括号没配对、count 不在 1..100).
+        // 先在 Window 副本上算目标, 失败就取消整条 d/c/y 命令.
+        Window moved = window_;
+        if (!moved.TryPercent(buffer_, count, has_count)) {
+            return;
+        }
+        target = moved.GetCursor();
+    } else if (motion == Motion::Right) {
         const std::string& line = buffer_.GetLineAt(origin.row_);
         target = {origin.row_, std::min(origin.column_ + count, line.size())};
     } else if (motion == Motion::Left) {
@@ -807,9 +815,11 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
     }
 
     const bool linewise = motion == Motion::Down || motion == Motion::Up ||
-                          motion == Motion::FileStart || motion == Motion::FileEnd;
+                          motion == Motion::FileStart || motion == Motion::FileEnd ||
+                          (motion == Motion::Percent && has_count);
     const bool inclusive = motion == Motion::LineEnd ||
-                           motion == Motion::WordEnd || motion == Motion::BigWordEnd;
+                           motion == Motion::WordEnd || motion == Motion::BigWordEnd ||
+                           (motion == Motion::Percent && !has_count);
     const bool word_forward = motion == Motion::WordForward ||
                               motion == Motion::BigWordForward;
 

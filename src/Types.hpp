@@ -71,6 +71,7 @@ enum class Motion {
     BigWordEnd,         // E
     BigWordBackward,    // B
     BigWordEndBackward, // gE
+    Percent,            // %: 括号匹配, 或 [count]% 按百分比跳行
 };
 
 } // namespace sjtu

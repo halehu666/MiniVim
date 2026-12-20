@@ -127,6 +127,8 @@ EditorAction NormalModeParser::FeedOperator(KeyEvent key) {
     case '^': return EmitOperatorMotion(Motion::FirstNonBlank);
     case '$': return EmitOperatorMotion(Motion::LineEnd);
     case 'G': return EmitOperatorMotion(Motion::FileEnd);
+    // 无 count 时是括号匹配; 有 count 时是按百分比跳行.
+    case '%': return EmitOperatorMotion(Motion::Percent);
     case 'w': return EmitOperatorMotion(Motion::WordForward);
     case 'e': return EmitOperatorMotion(Motion::WordEnd);
     case 'b': return EmitOperatorMotion(Motion::WordBackward);
@@ -329,6 +331,8 @@ EditorAction NormalModeParser::Feed(KeyEvent key) {
     case '^': return GenerateMotion(Motion::FirstNonBlank);
     case '$': return GenerateMotion(Motion::LineEnd);
     case 'G': return GenerateMotion(Motion::FileEnd);
+    // 无 count 时是括号匹配; 有 count 时是按百分比跳行.
+    case '%': return GenerateMotion(Motion::Percent);
 
     // word 移动
     case 'w': return GenerateMotion(Motion::WordForward);
