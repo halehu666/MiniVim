@@ -621,4 +621,58 @@ void Window::ScrollBottom() {
     viewport_.top_ = (cursor_.row_ > offset) ? (cursor_.row_ - offset) : 0;
 }
 
-} // namespace sjtu
+void Window::KeepCursorInView(const Buffer& buffer){
+    const size_t h = buffer.GetLineCount();
+    if(h == 0) return;
+    std::size_t first_visible = viewport_.top_;
+    std::size_t last_visible = std::min(viewport_.top_ + viewport_.rows_ - 1,h - 1);
+    std::size_t target_row = cursor_.row_;
+    if(target_row < first_visible) target_row = first_visible;
+    if(target_row > last_visible) target_row = last_visible;
+    if(target_row == cursor_.row_) return;
+     // 光标需要被拉回可见范围. 用 curswant 计算目标行的列.
+    const std::string& target_line = buffer.GetLineAt(target_row);
+    std::size_t target_column =
+        RenderColumnToBufferColumn(target_line, desired_column_);
+    // Normal 模式规定光标必须停在真实字符上.
+    // 空行只有0列合法; 非空行最大列是长度-1.
+    if (target_line.empty()) {
+        target_column = 0;
+    } else if (target_column >= target_line.size()) {
+        target_column = target_line.size() - 1;
+    }
+    // 只修改光标位置, 不修改 desired_column_.
+    cursor_.row_ = target_row;
+    cursor_.column_ = target_column;
+    // 目标行已经在可见范围内, 所以这里不会再改变 top_.
+    // 它主要用于保证横向视口也能让新光标位置可见.
+    EnsureCursorVisible(buffer); 
+}
+
+void Window::ScrollViewDown(const Buffer& buffer, std::size_t count) {
+    const std::size_t line_count = buffer.GetLineCount();
+    if (line_count == 0) {
+        return;
+    }
+
+    const std::size_t max_top = line_count - 1;
+    if (count > max_top - viewport_.top_) {
+        viewport_.top_ = max_top;
+    } else {
+        viewport_.top_ += count;
+    }
+    KeepCursorInView(buffer);
+}
+
+void Window::ScrollViewUp(const Buffer& buffer, std::size_t count) {
+    if (count > viewport_.top_) {
+        viewport_.top_ = 0;
+    } else {
+        viewport_.top_ -= count;
+    }
+    KeepCursorInView(buffer);
+}
+
+}
+
+// namespace sjtu

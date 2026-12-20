@@ -173,6 +173,15 @@ void Editor::Execute(const EditorAction& action) {
     case ActionKind::ScrollBottom:
         window_.ScrollBottom();
         return;
+
+    case ActionKind::ScrollViewDown:
+        // action.count_ 已经由 NormalModeParser 解析并携带进来.
+        window_.ScrollViewDown(buffer_, action.count_);
+        return;
+
+    case ActionKind::ScrollViewUp:
+        window_.ScrollViewUp(buffer_, action.count_);
+        return;    
     }
 }
 

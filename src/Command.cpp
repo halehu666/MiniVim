@@ -149,6 +149,13 @@ EditorAction NormalModeParser::Feed(KeyEvent key) {
         return {};
     }
 
+    if(key.IsControl('E')){
+        return GenerateCommand(ActionKind::ScrollViewDown);
+    }
+    if(key.IsControl('Y')){
+        return GenerateCommand(ActionKind::ScrollViewUp);
+    }
+
     const char value = key.value_;
 
     // ---------- 5. 数字: 作为 count 累积, 不马上产生动作 ----------

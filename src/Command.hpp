@@ -35,6 +35,8 @@ enum class ActionKind {
     ScrollTop,          // zt: 当前行放到窗口最上方
     ScrollCenter,       // zz: 当前行放到窗口中间
     ScrollBottom,       // zb: 当前行放到窗口最下方
+    ScrollViewDown,
+    ScrollViewUp
 };
 
 //EditorAction是在NormalMode下我们的Editor真正收到的指令.

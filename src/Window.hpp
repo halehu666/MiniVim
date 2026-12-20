@@ -41,6 +41,8 @@ public:
     void ScrollTop();     // zt
     void ScrollCenter();  // zz
     void ScrollBottom();  // zb
+    void ScrollViewDown(const Buffer& buffer,size_t count); //c-e
+    void ScrollViewUp(const Buffer& buffer,size_t count); //c-y
 
 private:
     void MoveLeft(const Buffer& buffer, size_t count);
@@ -58,6 +60,8 @@ private:
     //big_word 表示按 WORD 规则划分(big_word=true),
     //否则按普通 word 规则划分.
     void MoveWord(const Buffer& buffer, Motion motion, size_t count);
+
+    void KeepCursorInView(const Buffer& buffer);
 
     Position cursor_{}; //Buffer中的光标位置
     Viewport viewport_{}; //正文可见区域及其滚动偏移
