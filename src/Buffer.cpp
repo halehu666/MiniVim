@@ -139,6 +139,12 @@ void Buffer::SplitLine(std::size_t row, std::size_t column) {
         column = lines_[row].size();
     }
 
+    for (MarkEntry& mark : marks_) {
+        if (mark.valid && mark.position.row_ > row) {
+            ++mark.position.row_;
+        }
+    }
+
     std::string suffix = lines_[row].substr(column);
     lines_[row].erase(column);
     lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(row + 1),
@@ -152,7 +158,19 @@ void Buffer::JoinLine(std::size_t row) {
     if (row + 1 >= lines_.size()) {
         return;
     }
+    for (MarkEntry& mark : marks_) {
+        if (!mark.valid) {
+            continue;
+        }
 
+        if (mark.position.row_ == row + 1) {
+            // 被合并掉的行上的标记失效
+            mark.valid = false;
+        } else if (mark.position.row_ > row + 1) {
+            // 下面的标记整体上移一行
+            --mark.position.row_;
+        }
+    }
     lines_[row] += lines_[row + 1];
     lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(row + 1));
 
