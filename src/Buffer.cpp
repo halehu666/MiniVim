@@ -6,6 +6,7 @@
 #include <string>
 #include <utility>
 
+
 namespace sjtu {
 
 namespace {
@@ -210,13 +211,18 @@ void Buffer::EraseLine(std::size_t row) {
     if (row >= lines_.size()) {
         return;
     }
-
-    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(row));
-
-    //维持"Buffer 至少有一行"的不变量.
-    if (lines_.empty()) {
-        lines_.push_back("");
+    if(lines_.size() == 1){
+        for(MarkEntry& mark: marks_) mark.valid = false;
+        lines_[0].clear();
+        return;
     }
+    for(MarkEntry& mark: marks_){
+        if(mark.valid){
+            if(mark.position.row_ == row) mark.valid = false;
+            else if(mark.position.row_ > row) -- mark.position.row_;
+        }
+    }
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(row));
 
     modified_ = true;
 }
@@ -226,6 +232,11 @@ void Buffer::InsertLine(std::size_t row, std::string value) {
         row = lines_.size();
     }
 
+    for(MarkEntry& mark: marks_){
+        if(mark.valid == false) continue;
+        if(mark.position.row_ >= row) ++ mark.position.row_;
+    }
+    
     lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(row),
                   std::move(value));
     modified_ = true;
@@ -288,6 +299,19 @@ void Buffer::WriteTo(const std::filesystem::path& path,
     if (!output) {
         throw std::runtime_error("cannot write file: " + path.string());
     }
+}
+
+void Buffer::SetMark(char name,Position position){
+    if(name < 'a' || name > 'z') return;
+    marks_[name - 'a'].position = position;
+    marks_[name - 'a'].valid = true;
+}
+
+bool Buffer::GetMark(char name,Position& position) const{
+    if(name < 'a' || name > 'z') return false;
+    if(!marks_[name - 'a'].valid) return false;
+    position = marks_[name - 'a'].position;
+    return true;
 }
 
 } // namespace sjtu

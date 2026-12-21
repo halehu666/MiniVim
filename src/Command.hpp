@@ -52,7 +52,10 @@ enum class ActionKind {
     EnterSearchForward, // /
     EnterSearchBackward,// ?
     SearchNext,         // n
-    SearchPrevious      // N
+    SearchPrevious,      // N
+
+    setMark,
+    JumpMark
 };
 
 //EditorAction是在NormalMode下我们的Editor真正收到的指令.
@@ -113,6 +116,8 @@ private:
         G,
         Z,
         Replace,
+        MarkSet,
+        MarkJump
     };
 
     //把当前 count 和动作种类打包成 EditorAction,并清空解析状态.

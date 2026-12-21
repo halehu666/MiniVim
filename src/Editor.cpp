@@ -399,6 +399,12 @@ void Editor::Execute(const EditorAction& action) {
     case ActionKind::SearchPrevious:
         RepeatSearch(true, action.count_);
         return;
+    case ActionKind::setMark:
+        buffer_.SetMark(action.character_.value(), window_.GetCursor());
+        return;
+    case ActionKind::JumpMark:
+        JumpMark(action.character_.value());
+        return;
     }
 }
 
@@ -1326,6 +1332,21 @@ bool Editor::LoadBuffer(const std::filesystem::path& path) {
         message_ = std::string("E484: Can't open file: ") + error.what();
         return false;
     }
+}
+
+void Editor::JumpMark(char name){
+    Position target;
+    if(!buffer_.GetMark(name,target)) return;
+    if(target.row_ >= buffer_.GetLineCount()) return;
+    const std::string& line = buffer_.GetLineAt(target.row_);
+    //标记保存的是 Buffer 列号, 行内字符可能已经被增删.
+    //跳转时把列限制到当前行的合法范围.
+    if (line.empty()) {
+        target.column_ = 0;
+    } else if (target.column_ >= line.size()) {
+        target.column_ = line.size() - 1;
+    }
+    window_.SetCursor(buffer_, target, false);
 }
 
 } // namespace sjtu

@@ -97,6 +97,8 @@ private:
     //用于 :e / :e! 以及重新加载当前文件.
     bool LoadBuffer(const std::filesystem::path& path);
 
+    void JumpMark(char name);
+
     //一个寄存器的简化记录: 文本内容 + 是否为行级内容.
     //d/c/y/x/X 会写入它, p/P 会读取它.
     struct RegisterEntry {

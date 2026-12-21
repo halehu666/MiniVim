@@ -264,6 +264,17 @@ EditorAction NormalModeParser::Feed(KeyEvent key) {
         return {};
     }
 
+    if(prefix_ == Prefix::MarkSet || prefix_ == Prefix::MarkJump){
+        if(key.code_ == KeyCode::Character && key.value_ >= 'a' && key.value_ <= 'z'){
+            EditorAction action = GenerateCommand(prefix_ == Prefix::MarkSet ? 
+            ActionKind::setMark : ActionKind::JumpMark);
+            action.character_ = key.value_;
+            return action;
+        }
+        Cancel();
+        return {};
+    }
+
     // ---------- 4. 普通状态: Esc 取消所有正在输入的 count/前缀 ----------
     if (key.code_ == KeyCode::Escape) {
         Cancel();
@@ -352,6 +363,12 @@ EditorAction NormalModeParser::Feed(KeyEvent key) {
     case 'X': return GenerateCommand(ActionKind::DeleteCharBefore);
     case '~': return GenerateCommand(ActionKind::ToggleCase);
     case 'J': return GenerateCommand(ActionKind::JoinLines);
+    case 'm': 
+        prefix_ = Prefix::MarkSet;
+        return {};
+    case '`':
+        prefix_ = Prefix::MarkJump;
+        return {};
 
     // ===== 操作符: d/c/y 先进入 pending 状态, 等 motion =====
     case 'd':

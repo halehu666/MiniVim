@@ -1,8 +1,10 @@
 #ifndef MINIVIM_BUFFER_HPP
 #define MINIVIM_BUFFER_HPP
 
+#include <array>
 #include <filesystem>
 #include <vector>
+#include "Types.hpp"
 
 namespace sjtu {
 
@@ -52,6 +54,8 @@ public:
     //在 row 前插入一整行; row 可以等于行数(表示追加到末尾).
     //p/P 的行级粘贴和字符级粘贴跨行时会用到.
     void InsertLine(std::size_t row, std::string value);
+    void SetMark(char name,Position position);
+    bool GetMark(char name,Position& position) const;
 
 private:
     //把当前内容写进 path. trailing_newline 表示最后一行后是否输出换行.
@@ -63,6 +67,11 @@ private:
     //特殊地, 整个 Buffer 只有一个空行且是被修改后的空内容时, 不产生多余换行.
     bool ShouldWriteTrailingNewline() const;
 
+    struct MarkEntry{
+        Position position{};
+        bool valid{false};
+    };
+    std::array<MarkEntry,26> marks_{};
     std::vector<std::string> lines_; //文件每行的字符内容,不包含末尾换行符
     std::filesystem::path path_;    //打开文件的路径
 
