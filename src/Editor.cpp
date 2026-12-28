@@ -1254,17 +1254,11 @@ void Editor::EnterVisual(bool linewise, std::size_t count, bool has_count) {
     visual_count_ = 0;
     visual_g_pending_ = false;
 
-    if (use_linewise) {
-        const std::size_t row = std::min(
-            cursor.row_ + total - 1, buffer_.GetLineCount() - 1);
-        window_.SetCursor(buffer_, {row, cursor.column_}, false);
-    } else {
-        const std::string& line = buffer_.GetLineAt(cursor.row_);
-        std::size_t column = cursor.column_;
-        if (!line.empty()) {
-            column = std::min(column + total - 1, line.size() - 1);
-        }
-        window_.SetCursor(buffer_, {cursor.row_, column}, false);
+    //用正常 motion 扩展选区, 这样 count 和 curswant 的行为一致.
+    if (total > 1) {
+        window_.ApplyMotion(buffer_,
+                            use_linewise ? Motion::Down : Motion::Right,
+                            total - 1, true);
     }
     mode_ = Mode::Visual;
     message_.clear();
@@ -1290,12 +1284,23 @@ void Editor::UpdateVisualLast() {
     } else if (start.row_ == end.row_) {
         size = end.column_ - start.column_ + 1;
     } else {
-        size = buffer_.GetLineAt(start.row_).size() - start.column_;
-        for (std::size_t row = start.row_ + 1; row < end.row_; ++row) {
-            size += buffer_.GetLineAt(row).size() + 1;
+        //跨行字符选区: 计算实际选中的字符数, 行与行之间算一个换行.
+        size = 0;
+        for (std::size_t row = start.row_; row <= end.row_; ++row) {
+            const std::string& line = buffer_.GetLineAt(row);
+            const std::size_t from =
+                row == start.row_ ? start.column_ : 0;
+            const std::size_t to =
+                row == end.row_
+                    ? end.column_
+                    : (line.empty() ? 0 : line.size() - 1);
+            if (!line.empty() && from <= to && from < line.size()) {
+                size += to - from + 1;
+            }
+            if (row < end.row_) {
+                ++size;
+            }
         }
-        size += end.column_ + 1;
-        size += end.row_ - start.row_;
     }
 
     visual_has_last_ = true;
