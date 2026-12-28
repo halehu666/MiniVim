@@ -37,7 +37,8 @@ enum class ActionKind {
     DeleteCharBefore,   // [count]X: 删除光标前的 count 个字符
     ToggleCase,         // [count]~: 翻转当前行最多 count 个字符的大小写
     Repeat,             // .: 重复上一次修改
-    Undo,               // u / U
+    Undo,               // u
+    UndoLine,           // U: 撤销当前行最近的修改
     Redo,               // <C-r>
     VisualChar,         // v
     VisualLine,         // V

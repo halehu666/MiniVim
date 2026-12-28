@@ -34,6 +34,7 @@ public:
     void RestoreLines(const std::vector<std::string>& lines);
     std::string GetDisplayName() const;
     bool IsModified() const ;
+    void SetModified(bool value) { modified_ = value; }
 
     //当前 Buffer 是否有关联的文件名. 没有文件名时 :w/:q/:e 的若干行为会失败.
     bool HasFileName() const;

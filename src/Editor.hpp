@@ -15,6 +15,7 @@ Advanced 第一批补充:
 
 #include <array>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -56,6 +57,7 @@ private:
     //Visual 模式.
     void HandleVisual(KeyEvent key);
     void EnterVisual(bool linewise, std::size_t count, bool has_count);
+    void EnterVisualExact(bool linewise, std::size_t size);
     void LeaveVisual();
     void ApplyVisualOperator(char op);
     void UpdateVisualLast();
@@ -138,6 +140,8 @@ private:
     //取得命令写/读的寄存器; 未指定时是 unnamed.
     RegisterEntry& RegisterFor(std::optional<char> name);
     const RegisterEntry& RegisterFor(std::optional<char> name) const;
+    //写入寄存器; 命名寄存器操作同时更新 unnamed (Vim 行为).
+    void StoreRegister(std::optional<char> name, RegisterEntry entry);
 
     //宏录制和回放.
     void StartMacro(char name);
@@ -185,23 +189,30 @@ private:
     bool replaying_macro_{false};
 
     //. 重复上一次修改所需状态.
-    enum class RepeatKind { None, Action, Insert };
+    enum class RepeatKind { None, Action, Insert, Visual };
     std::optional<EditorAction> last_change_;
     RepeatKind repeat_kind_{RepeatKind::None};
     std::vector<KeyEvent> last_insert_keys_;
+    char repeat_visual_op_{0};
+    bool repeat_visual_linewise_{false};
+    std::size_t repeat_visual_size_{1};
 
     //undo / redo. 每条记录保存整个文本和当时的光标.
     struct Snapshot {
         std::vector<std::string> lines;
         Position cursor{};
+        bool modified{false};
     };
     Snapshot CaptureSnapshot() const;
     void PerformUndo();
     void PerformRedo();
+    void PerformLineUndo();
+    void UpdateLineUndo(const Snapshot& before, const Snapshot& after);
     std::vector<Snapshot> undo_stack_;
     std::vector<Snapshot> redo_stack_;
     bool have_pending_snapshot_{false};
     Snapshot pending_snapshot_;
+    std::map<std::size_t, std::string> line_undo_;
 
     //Visual 模式状态.
     bool visual_linewise_{false};

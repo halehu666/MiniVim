@@ -472,8 +472,8 @@ EditorAction NormalModeParser::Feed(KeyEvent key) {
     case '~': return GenerateCommand(ActionKind::ToggleCase);
     case 'J': return GenerateCommand(ActionKind::JoinLines);
     case '.': return GenerateCommand(ActionKind::Repeat);
-    case 'u':
-    case 'U': return GenerateCommand(ActionKind::Undo);
+    case 'u': return GenerateCommand(ActionKind::Undo);
+    case 'U': return GenerateCommand(ActionKind::UndoLine);
     case 'v': return GenerateCommand(ActionKind::VisualChar);
     case 'V': return GenerateCommand(ActionKind::VisualLine);
     case 'm': 

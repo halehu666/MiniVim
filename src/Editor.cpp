@@ -715,6 +715,7 @@ void Editor::ProcessKey(KeyEvent key) {
         if (have_pending_snapshot_) {
             Snapshot current = CaptureSnapshot();
             if (current.lines != pending_snapshot_.lines) {
+                UpdateLineUndo(pending_snapshot_, current);
                 undo_stack_.push_back(pending_snapshot_);
                 redo_stack_.clear();
             }
@@ -859,6 +860,10 @@ void Editor::Execute(const EditorAction& action) {
 
     case ActionKind::Undo:
         PerformUndo();
+        return;
+
+    case ActionKind::UndoLine:
+        PerformLineUndo();
         return;
 
     case ActionKind::Redo:
@@ -1077,7 +1082,7 @@ void Editor::EnterInsert(Position position, char command, std::size_t count) {
     insert_command_ = command;
     insert_count_ = count;
     insert_keys_.clear();
-    insert_recording_ = (command != 0);
+    insert_recording_ = true;
 }
 
 void Editor::RepeatInsertSessions(char command,
@@ -1100,6 +1105,7 @@ void Editor::RepeatInsertSessions(char command,
 
         //重放时不再记录/不再触发 count 重复.
         EnterInsert(pos, 0, 1);
+        insert_recording_ = false;
         for (const KeyEvent& key : keys) {
             HandleInsert(key);
         }
@@ -1125,8 +1131,9 @@ void Editor::LeaveInsert() {
     const std::size_t count = insert_count_;
     const std::vector<KeyEvent> keys = insert_keys_;
 
-    //记录插入内容, 供 . 重复插入命令时重放.
-    if (repeat_kind_ == RepeatKind::Insert) {
+    //记录插入内容, 供 . 重复插入/修改命令时重放.
+    if (repeat_kind_ == RepeatKind::Insert ||
+        (repeat_kind_ == RepeatKind::Visual && repeat_visual_op_ == 'c')) {
         last_insert_keys_ = keys;
     }
 
@@ -1141,7 +1148,9 @@ void Editor::LeaveInsert() {
 }
 
 void Editor::SaveRepeatState(const EditorAction& action) {
-    if (IsInsertCommandAction(action.kind_)) {
+    if (IsInsertCommandAction(action.kind_) ||
+        action.kind_ == ActionKind::Change ||
+        action.kind_ == ActionKind::ChangeLine) {
         last_change_ = action;
         repeat_kind_ = RepeatKind::Insert;
         last_insert_keys_.clear();
@@ -1161,6 +1170,25 @@ void Editor::RepeatLastChange(std::size_t count, bool has_count) {
     if (repeat_kind_ == RepeatKind::Insert) {
         const EditorAction original = *last_change_;
         const std::vector<KeyEvent> keys = last_insert_keys_;
+
+        if (!IsInsertCommandAction(original.kind_)) {
+            // c / cc / C: 重做修改动作, 再重放 Insert 内容.
+            EditorAction first = original;
+            if (has_count) {
+                first.count_ = count;
+                first.has_count_ = true;
+            }
+            Execute(first);
+            for (const KeyEvent& key : keys) {
+                HandleInsert(key);
+            }
+            LeaveInsert();
+            last_change_ = original;
+            repeat_kind_ = RepeatKind::Insert;
+            last_insert_keys_ = keys;
+            return;
+        }
+
         const char command = InsertCommandForAction(original.kind_);
         const std::size_t repeat_count =
             has_count ? count : original.count_;
@@ -1187,6 +1215,29 @@ void Editor::RepeatLastChange(std::size_t count, bool has_count) {
         return;
     }
 
+    if (repeat_kind_ == RepeatKind::Visual) {
+        const char op = repeat_visual_op_;
+        const bool linewise = repeat_visual_linewise_;
+        const std::size_t size = has_count ? count : repeat_visual_size_;
+        const std::vector<KeyEvent> keys = last_insert_keys_;
+
+        EnterVisualExact(linewise, size);
+        ApplyVisualOperator(op);
+        if (op == 'c') {
+            for (const KeyEvent& key : keys) {
+                HandleInsert(key);
+            }
+            LeaveInsert();
+        }
+
+        repeat_kind_ = RepeatKind::Visual;
+        repeat_visual_op_ = op;
+        repeat_visual_linewise_ = linewise;
+        repeat_visual_size_ = size;
+        last_insert_keys_ = keys;
+        return;
+    }
+
     //普通修改命令: 直接重新执行保存的 Action.
     EditorAction copy = *last_change_;
     if (has_count) {
@@ -1197,7 +1248,8 @@ void Editor::RepeatLastChange(std::size_t count, bool has_count) {
 }
 
 Editor::Snapshot Editor::CaptureSnapshot() const {
-    return Snapshot{buffer_.SnapshotLines(), window_.GetCursor()};
+    return Snapshot{buffer_.SnapshotLines(), window_.GetCursor(),
+                    buffer_.IsModified()};
 }
 
 void Editor::PerformUndo() {
@@ -1214,6 +1266,7 @@ void Editor::PerformUndo() {
     Snapshot state = undo_stack_.back();
     undo_stack_.pop_back();
     buffer_.RestoreLines(state.lines);
+    buffer_.SetModified(state.modified);
     window_.SetCursor(buffer_, state.cursor, false);
     have_pending_snapshot_ = false;
 }
@@ -1232,8 +1285,35 @@ void Editor::PerformRedo() {
     Snapshot state = redo_stack_.back();
     redo_stack_.pop_back();
     buffer_.RestoreLines(state.lines);
+    buffer_.SetModified(state.modified);
     window_.SetCursor(buffer_, state.cursor, false);
     have_pending_snapshot_ = false;
+}
+
+void Editor::UpdateLineUndo(const Snapshot& before, const Snapshot& after) {
+    if (before.lines.size() != after.lines.size()) {
+        line_undo_.clear();
+        return;
+    }
+    for (std::size_t row = 0; row < before.lines.size(); ++row) {
+        if (before.lines[row] != after.lines[row] &&
+            line_undo_.find(row) == line_undo_.end()) {
+            line_undo_[row] = before.lines[row];
+        }
+    }
+}
+
+void Editor::PerformLineUndo() {
+    if (line_undo_.empty()) {
+        return;
+    }
+    auto it = line_undo_.find(window_.GetCursor().row_);
+    if (it == line_undo_.end() || it->first >= buffer_.GetLineCount()) {
+        return;
+    }
+    buffer_.SetLine(it->first, it->second);
+    line_undo_.erase(it);
+    window_.SetCursor(buffer_, window_.GetCursor(), false);
 }
 
 // ===================== Visual 模式 =====================
@@ -1259,6 +1339,21 @@ void Editor::EnterVisual(bool linewise, std::size_t count, bool has_count) {
         window_.ApplyMotion(buffer_,
                             use_linewise ? Motion::Down : Motion::Right,
                             total - 1, true);
+    }
+    mode_ = Mode::Visual;
+    message_.clear();
+}
+
+void Editor::EnterVisualExact(bool linewise, std::size_t size) {
+    const Position cursor = window_.GetCursor();
+    visual_linewise_ = linewise;
+    visual_anchor_ = cursor;
+    visual_count_ = 0;
+    visual_g_pending_ = false;
+    if (size > 1) {
+        window_.ApplyMotion(buffer_,
+                            linewise ? Motion::Down : Motion::Right,
+                            size - 1, true);
     }
     mode_ = Mode::Visual;
     message_.clear();
@@ -1316,6 +1411,14 @@ void Editor::ApplyVisualOperator(char op) {
         std::swap(start, end);
     }
     UpdateVisualLast();
+
+    if (op == 'd' || op == 'c' || op == '~' || op == '<' || op == '>') {
+        repeat_kind_ = RepeatKind::Visual;
+        repeat_visual_op_ = op;
+        repeat_visual_linewise_ = visual_linewise_;
+        repeat_visual_size_ = visual_last_size_;
+        last_insert_keys_.clear();
+    }
 
     TextRange range;
     if (visual_linewise_) {
@@ -1715,9 +1818,7 @@ void Editor::DeleteCharacter(std::size_t count, std::optional<char> reg) {
     }
 
     //保存被删除文本,供以后 p/P 使用. 顺序就是原文本从左到右的顺序.
-    RegisterEntry& target = RegisterFor(reg);
-    target.text = line.substr(pos.column_, deleted);
-    target.linewise = false;
+    StoreRegister(reg, {line.substr(pos.column_, deleted), false});
 
     line.erase(pos.column_, deleted);
     buffer_.SetLine(pos.row_, std::move(line));
@@ -1753,9 +1854,7 @@ void Editor::DeleteCharacterBefore(std::size_t count, std::optional<char> reg) {
     }
 
     const std::size_t start = pos.column_ - deleted;
-    RegisterEntry& target = RegisterFor(reg);
-    target.text = line.substr(start, deleted);
-    target.linewise = false;
+    StoreRegister(reg, {line.substr(start, deleted), false});
 
     line.erase(start, deleted);
     buffer_.SetLine(pos.row_, std::move(line));
@@ -1967,7 +2066,7 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
         const std::string text = ExtractRangeText(buffer_, range);
 
         if (kind == ActionKind::Delete) {
-            target_register = {text, true};
+            StoreRegister(reg, {text, true});
             const Position next =
                 DeleteLineRange(buffer_, range.start.row_, range.end.row_);
             window_.SetCursor(buffer_, next, false);
@@ -1975,7 +2074,7 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
         }
 
         if (kind == ActionKind::Change) {
-            target_register = {text, true};
+            StoreRegister(reg, {text, true});
             const Position next =
                 ChangeLineRange(buffer_, range.start.row_, range.end.row_);
             EnterInsert(next);
@@ -1983,7 +2082,7 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
         }
 
         // y: 范围起点就是光标最终位置.
-        target_register = {text, true};
+        StoreRegister(reg, {text, true});
         window_.SetCursor(buffer_, range.start, false);
         return;
     }
@@ -1996,7 +2095,7 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
             return;
         }
         const std::string text = ExtractRangeText(buffer_, range);
-        target_register = {text, false};
+        StoreRegister(reg, {text, false});
         DeleteCharRange(buffer_, range);
         window_.SetCursor(buffer_, range.start, false);
         return;
@@ -2005,7 +2104,7 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
     if (kind == ActionKind::Change) {
         if (!empty) {
             const std::string text = ExtractRangeText(buffer_, range);
-            target_register = {text, false};
+            StoreRegister(reg, {text, false});
             DeleteCharRange(buffer_, range);
         }
         EnterInsert(empty ? origin : range.start);
@@ -2017,7 +2116,7 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
         return;
     }
     const std::string text = ExtractRangeText(buffer_, range);
-    target_register = {text, false};
+    StoreRegister(reg, {text, false});
     window_.SetCursor(buffer_, range.start, false);
 }
 
@@ -2036,20 +2135,20 @@ void Editor::ExecuteTextObjectOperator(ActionKind kind, char object,
     if (range.linewise) {
         const std::string text = ExtractRangeText(buffer_, range);
         if (kind == ActionKind::Delete) {
-            target_register = {text, true};
+            StoreRegister(reg, {text, true});
             const Position next =
                 DeleteLineRange(buffer_, range.start.row_, range.end.row_);
             window_.SetCursor(buffer_, next, false);
             return;
         }
         if (kind == ActionKind::Change) {
-            target_register = {text, true};
+            StoreRegister(reg, {text, true});
             const Position next =
                 ChangeLineRange(buffer_, range.start.row_, range.end.row_);
             EnterInsert(next);
             return;
         }
-        target_register = {text, true};
+        StoreRegister(reg, {text, true});
         window_.SetCursor(buffer_, range.start, false);
         return;
     }
@@ -2060,7 +2159,7 @@ void Editor::ExecuteTextObjectOperator(ActionKind kind, char object,
             return;
         }
         const std::string text = ExtractRangeText(buffer_, range);
-        target_register = {text, false};
+        StoreRegister(reg, {text, false});
         DeleteCharRange(buffer_, range);
         window_.SetCursor(buffer_, range.start, false);
         return;
@@ -2068,7 +2167,7 @@ void Editor::ExecuteTextObjectOperator(ActionKind kind, char object,
     if (kind == ActionKind::Change) {
         if (!empty) {
             const std::string text = ExtractRangeText(buffer_, range);
-            target_register = {text, false};
+            StoreRegister(reg, {text, false});
             DeleteCharRange(buffer_, range);
         }
         EnterInsert(empty ? origin : range.start);
@@ -2078,7 +2177,7 @@ void Editor::ExecuteTextObjectOperator(ActionKind kind, char object,
         return;
     }
     const std::string text = ExtractRangeText(buffer_, range);
-    target_register = {text, false};
+    StoreRegister(reg, {text, false});
     window_.SetCursor(buffer_, range.start, false);
 }
 
@@ -2105,11 +2204,11 @@ void Editor::ExecuteLineOperator(ActionKind kind, std::size_t count,
     const std::string text = ExtractRangeText(buffer_, range);
 
     if (kind == ActionKind::YankLine) {
-        target_register = {text, true};
+        StoreRegister(reg, {text, true});
         return;
     }
 
-    target_register = {text, true};
+    StoreRegister(reg, {text, true});
 
     if (kind == ActionKind::DeleteLine) {
         const Position next = DeleteLineRange(buffer_, origin.row_, last);
@@ -2199,6 +2298,13 @@ const Editor::RegisterEntry& Editor::RegisterFor(
         return named_registers_[*name - 'a'];
     }
     return unnamed_register_;
+}
+
+void Editor::StoreRegister(std::optional<char> name, RegisterEntry entry) {
+    if (name.has_value() && *name >= 'a' && *name <= 'z') {
+        named_registers_[*name - 'a'] = entry;
+    }
+    unnamed_register_ = entry;
 }
 
 void Editor::StartMacro(char name) {
@@ -2548,6 +2654,10 @@ void Editor::ExecuteCommandLine() {
 
         //加载目标文件. 成功后 Buffer 和 Window 都已重置.
         if (LoadBuffer(target)) {
+            undo_stack_.clear();
+            redo_stack_.clear();
+            line_undo_.clear();
+            have_pending_snapshot_ = false;
             message_ = "\"" + buffer_.GetDisplayName() + "\" loaded";
         }
         return;
