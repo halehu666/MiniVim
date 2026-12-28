@@ -360,7 +360,11 @@ EditorAction NormalModeParser::Feed(KeyEvent key) {
 
     // Basic 模式切换
     case 'i': return GenerateCommand(ActionKind::InsertBefore);
+    case 'I': return GenerateCommand(ActionKind::InsertAtFirstNonBlank);
     case 'a': return GenerateCommand(ActionKind::InsertAfter);
+    case 'A': return GenerateCommand(ActionKind::InsertAtLineEnd);
+    case 'o': return GenerateCommand(ActionKind::OpenLineBelow);
+    case 'O': return GenerateCommand(ActionKind::OpenLineAbove);
     case ':': return GenerateCommand(ActionKind::EnterCommandLine);
 
     // 本批新增的编辑命令

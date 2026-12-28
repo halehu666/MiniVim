@@ -25,6 +25,10 @@ enum class ActionKind {
     Move,
     InsertBefore,
     InsertAfter,
+    InsertAtFirstNonBlank, // I
+    InsertAtLineEnd,       // A
+    OpenLineBelow,         // o
+    OpenLineAbove,         // O
     EnterCommandLine,
     // ===== 本批 Advanced 新增 =====
     JoinLines,          // J: 合并当前行及后面若干行

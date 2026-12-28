@@ -16,6 +16,7 @@ Advanced 第一批补充:
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "Buffer.hpp"
 #include "Command.hpp"
@@ -47,9 +48,12 @@ private:
     void Execute(const EditorAction& action);
 
     //ProcessKey的下属函数之一,Editor在InsertMode下对于KeyEvent的处理逻辑
-    void EnterInsert(Position position);
+    void EnterInsert(Position position, char command = 0, std::size_t count = 1);
     void LeaveInsert();
     void HandleInsert(KeyEvent key);
+    //重复执行一次 insert session, 供 [count]i/I/a/A/o/O 使用.
+    void RepeatInsertSessions(char command, const std::vector<KeyEvent>& keys,
+                              std::size_t remaining);
 
     //ProcessKey的下属函数之一,Editor在CommandMode下对于KeyEvent的处理逻辑
     void HandleCommandLine(KeyEvent key);
@@ -137,6 +141,12 @@ private:
 
     //未命名寄存器. d/c/y/x/X 写入, p/P 读取.
     RegisterEntry unnamed_register_;
+
+    //当前 Insert session 的按键记录, 用于 [count]i/I/a/A/o/O.
+    std::vector<KeyEvent> insert_keys_;
+    char insert_command_{0};       // 'i','I','a','A','o','O'
+    std::size_t insert_count_{1};  // 插入命令的 count
+    bool insert_recording_{false}; // 是否正在记录当前 Insert session
 };
 
 } // namespace sjtu

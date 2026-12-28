@@ -288,22 +288,57 @@ void Editor::Execute(const EditorAction& action) {
         return;
 
     case ActionKind::InsertBefore:
-        //进入InsertMode,Editor自己就有对应方法
-        EnterInsert(window_.GetCursor());
+        //i: 在当前字符之前进入 Insert.
+        EnterInsert(window_.GetCursor(), 'i', action.count_);
         return;
 
     case ActionKind::InsertAfter: {
-        //从当前Char之后进入InsertMode
-        //特判:如果Buffer表示当前Cursor所在的行是空的怎么办?
+        //a: 在当前字符之后进入 Insert.
         Position pos = window_.GetCursor();
         std::string line = buffer_.GetLineAt(pos.row_);
-
-        //非空行且尚未在行尾: 右移一格到"当前字符之后"的插入位置.
-        //空行、或已经在行尾时,保持0/行尾位置.
         if (!line.empty() && pos.column_ < line.size()) {
             ++pos.column_;
         }
-        EnterInsert(pos);
+        EnterInsert(pos, 'a', action.count_);
+        return;
+    }
+
+    case ActionKind::InsertAtFirstNonBlank: {
+        //I: 在当前行第一个非空白字符之前进入 Insert.
+        //整行只有空格/Tab 时从第 0 列开始; 真正的空行也在 0 列.
+        Position pos = window_.GetCursor();
+        const std::string& line = buffer_.GetLineAt(pos.row_);
+        std::size_t column = 0;
+        while (column < line.size() &&
+               (line[column] == ' ' || line[column] == '\t')) {
+            ++column;
+        }
+        pos.column_ = column == line.size() ? 0 : column;
+        EnterInsert(pos, 'I', action.count_);
+        return;
+    }
+
+    case ActionKind::InsertAtLineEnd: {
+        //A: 在当前行行末进入 Insert.
+        Position pos = window_.GetCursor();
+        pos.column_ = buffer_.GetLineAt(pos.row_).size();
+        EnterInsert(pos, 'A', action.count_);
+        return;
+    }
+
+    case ActionKind::OpenLineBelow: {
+        //o: 在当前行下面新建空行, 并在新行进入 Insert.
+        Position pos = window_.GetCursor();
+        buffer_.InsertLine(pos.row_ + 1, "");
+        EnterInsert({pos.row_ + 1, 0}, 'o', action.count_);
+        return;
+    }
+
+    case ActionKind::OpenLineAbove: {
+        //O: 在当前行上面新建空行, 并在新行进入 Insert.
+        Position pos = window_.GetCursor();
+        buffer_.InsertLine(pos.row_, "");
+        EnterInsert({pos.row_, 0}, 'O', action.count_);
         return;
     }
 
@@ -427,6 +462,11 @@ void Editor::HandleInsert(KeyEvent key) {
         return;
     }
 
+    //记录当前 Insert session 的非 Esc 按键, 供 [count]i/I/a/A/o/O 重放.
+    if (insert_recording_) {
+        insert_keys_.push_back(key);
+    }
+
     if (key.code_ == KeyCode::Enter) {
         buffer_.SplitLine(pos.row_, pos.column_);
         ++pos.row_;
@@ -482,11 +522,44 @@ void Editor::HandleInsert(KeyEvent key) {
     }
 }
 
-void Editor::EnterInsert(Position position) {
+void Editor::EnterInsert(Position position, char command, std::size_t count) {
     //切换到Insert模式,设置插入位置并清除旧提示;允许光标停在行尾字符之后
     mode_ = Mode::Insert;
     window_.SetCursor(buffer_, position, true);
     message_.clear();
+
+    //只有 i/I/a/A/o/O 需要记录 session 以支持 count.
+    insert_command_ = command;
+    insert_count_ = count;
+    insert_keys_.clear();
+    insert_recording_ = (command != 0);
+}
+
+void Editor::RepeatInsertSessions(char command,
+                                  const std::vector<KeyEvent>& keys,
+                                  std::size_t remaining) {
+    //第一遍 Insert session 已经结束, 这里重复剩下的 count-1 遍.
+    //i/I/a/A 重复时从“最后插入字符之后”开始; o/O 重复时在下面再开一行.
+    for (std::size_t repeat = 0; repeat < remaining; ++repeat) {
+        Position pos;
+        if (command == 'o' || command == 'O') {
+            pos = {window_.GetCursor().row_ + 1, 0};
+            buffer_.InsertLine(pos.row_, "");
+        } else {
+            pos = window_.GetCursor();
+            const std::string& line = buffer_.GetLineAt(pos.row_);
+            if (!line.empty() && pos.column_ < line.size()) {
+                ++pos.column_;
+            }
+        }
+
+        //重放时不再记录/不再触发 count 重复.
+        EnterInsert(pos, 0, 1);
+        for (const KeyEvent& key : keys) {
+            HandleInsert(key);
+        }
+        LeaveInsert();
+    }
 }
 
 void Editor::LeaveInsert() {
@@ -497,6 +570,24 @@ void Editor::LeaveInsert() {
     }
     mode_ = Mode::Normal;
     window_.SetCursor(buffer_, pos, false);
+
+    if (!insert_recording_) {
+        return;
+    }
+
+    //结束第一遍 session, 保存重复所需信息.
+    const char command = insert_command_;
+    const std::size_t count = insert_count_;
+    const std::vector<KeyEvent> keys = insert_keys_;
+
+    insert_recording_ = false;
+    insert_command_ = 0;
+    insert_count_ = 1;
+    insert_keys_.clear();
+
+    if (count > 1) {
+        RepeatInsertSessions(command, keys, count - 1);
+    }
 }
 
 // ===================== 以下为本批新增的 Normal 编辑动作 =====================
