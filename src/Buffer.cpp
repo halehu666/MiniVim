@@ -78,6 +78,18 @@ std::size_t Buffer::GetLineCount() const {
     return lines_.size();
 }
 
+std::vector<std::string> Buffer::SnapshotLines() const {
+    return lines_;
+}
+
+void Buffer::RestoreLines(const std::vector<std::string>& lines) {
+    lines_ = lines;
+    if (lines_.empty()) {
+        lines_.push_back("");
+    }
+    modified_ = true;
+}
+
 const std::string& Buffer::GetLineAt(std::size_t row) const {
     //返回第row行的内容
     return lines_.at(row);

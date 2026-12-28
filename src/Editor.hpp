@@ -13,6 +13,7 @@ Advanced 第一批补充:
 #ifndef MINIVIM_EDITOR_HPP
 #define MINIVIM_EDITOR_HPP
 
+#include <array>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -51,9 +52,19 @@ private:
     void EnterInsert(Position position, char command = 0, std::size_t count = 1);
     void LeaveInsert();
     void HandleInsert(KeyEvent key);
+
+    //Visual 模式.
+    void HandleVisual(KeyEvent key);
+    void EnterVisual(bool linewise, std::size_t count, bool has_count);
+    void LeaveVisual();
+    void ApplyVisualOperator(char op);
+    void UpdateVisualLast();
     //重复执行一次 insert session, 供 [count]i/I/a/A/o/O 使用.
     void RepeatInsertSessions(char command, const std::vector<KeyEvent>& keys,
                               std::size_t remaining);
+    //. 重复上一次修改.
+    void SaveRepeatState(const EditorAction& action);
+    void RepeatLastChange(std::size_t count, bool has_count);
 
     //ProcessKey的下属函数之一,Editor在CommandMode下对于KeyEvent的处理逻辑
     void HandleCommandLine(KeyEvent key);
@@ -86,9 +97,10 @@ private:
     //[count]r{value}: 把从光标开始的 count 个字符替换成 value.
     void ReplaceCharacter(char value, std::size_t count);
     //[count]x: 删除从光标开始的字符.
-    void DeleteCharacter(std::size_t count);
+    void DeleteCharacter(std::size_t count, std::optional<char> reg = std::nullopt);
     //[count]X: 删除光标之前的字符.
-    void DeleteCharacterBefore(std::size_t count);
+    void DeleteCharacterBefore(std::size_t count,
+                               std::optional<char> reg = std::nullopt);
     //[count]~: 翻转当前行内最多 count 个字符的大小写.
     void ToggleCase(std::size_t count);
 
@@ -97,11 +109,18 @@ private:
     //motion 和 count 决定操作范围.
     void ExecuteOperator(ActionKind kind, Motion motion,
                          std::size_t count, bool has_count,
+                         std::optional<char> reg = std::nullopt,
                          std::optional<Position> forced_target = std::nullopt);
     //dd / cc / yy: 连续两次 operator, 范围是整行.
-    void ExecuteLineOperator(ActionKind kind, std::size_t count);
-    //p/P: 把 unnamed register 粘贴到当前行之后/之前.
-    void PutRegister(bool before, std::size_t count);
+    void ExecuteLineOperator(ActionKind kind, std::size_t count,
+                             std::optional<char> reg = std::nullopt);
+    //d/c/y + text object.
+    void ExecuteTextObjectOperator(ActionKind kind, char object, bool inner,
+                                   std::size_t count,
+                                   std::optional<char> reg = std::nullopt);
+    //p/P: 把 register 粘贴到当前行之后/之前.
+    void PutRegister(bool before, std::size_t count,
+                     std::optional<char> reg = std::nullopt);
 
     //用 path 的内容替换当前 Buffer,并重置光标/视口.
     //用于 :e / :e! 以及重新加载当前文件.
@@ -116,6 +135,16 @@ private:
         bool linewise{false};
     };
 
+    //取得命令写/读的寄存器; 未指定时是 unnamed.
+    RegisterEntry& RegisterFor(std::optional<char> name);
+    const RegisterEntry& RegisterFor(std::optional<char> name) const;
+
+    //宏录制和回放.
+    void StartMacro(char name);
+    void StopMacro();
+    void ExecuteMacro(char name, std::size_t count);
+    void RecordMacroKey(KeyEvent key);
+
     Buffer buffer_; //文件的实际内容
     Terminal terminal_; //读取按键,向终端输出,管理终端设置
     Window window_; //光标和当前可见区域
@@ -126,6 +155,10 @@ private:
     std::string command_; //命令行/搜索模式下已经输入的内容
     std::string message_; //底部的提示或错误信息
     bool running_{true}; //设为false后结束主循环
+
+    //行号显示选项.
+    bool number_{false};
+    bool relativenumber_{false};
 
     //搜索状态.
     bool search_backward_{false};      //本次搜索输入的方向: false=向前, true=向后
@@ -138,9 +171,46 @@ private:
     Motion operator_search_motion_{Motion::SearchForward};
     std::size_t operator_search_count_{1};
     bool operator_search_has_count_{false};
+    std::optional<char> operator_search_register_{};
 
-    //未命名寄存器. d/c/y/x/X 写入, p/P 读取.
+    //未命名寄存器和 a-z 命名寄存器.
     RegisterEntry unnamed_register_;
+    std::array<RegisterEntry, 26> named_registers_{};
+
+    //宏录制状态.
+    bool recording_{false};
+    char recording_register_{0};
+    std::string recording_keys_;
+    char last_recorded_register_{0};
+    bool replaying_macro_{false};
+
+    //. 重复上一次修改所需状态.
+    enum class RepeatKind { None, Action, Insert };
+    std::optional<EditorAction> last_change_;
+    RepeatKind repeat_kind_{RepeatKind::None};
+    std::vector<KeyEvent> last_insert_keys_;
+
+    //undo / redo. 每条记录保存整个文本和当时的光标.
+    struct Snapshot {
+        std::vector<std::string> lines;
+        Position cursor{};
+    };
+    Snapshot CaptureSnapshot() const;
+    void PerformUndo();
+    void PerformRedo();
+    std::vector<Snapshot> undo_stack_;
+    std::vector<Snapshot> redo_stack_;
+    bool have_pending_snapshot_{false};
+    Snapshot pending_snapshot_;
+
+    //Visual 模式状态.
+    bool visual_linewise_{false};
+    Position visual_anchor_{};
+    std::size_t visual_count_{0};
+    bool visual_g_pending_{false};
+    bool visual_has_last_{false};
+    bool visual_last_linewise_{false};
+    std::size_t visual_last_size_{1};
 
     //当前 Insert session 的按键记录, 用于 [count]i/I/a/A/o/O.
     std::vector<KeyEvent> insert_keys_;

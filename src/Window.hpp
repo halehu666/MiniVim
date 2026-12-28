@@ -50,6 +50,8 @@ public:
     void ScrollBottom();  // zb
     void ScrollViewDown(const Buffer& buffer,size_t count); //c-e
     void ScrollViewUp(const Buffer& buffer,size_t count); //c-y
+    // <C-d> / <C-u>: 按 step 行做半屏滚动, 同时移动光标的行.
+    void HalfPage(const Buffer& buffer, std::size_t step, bool down);
 
     //用于 d/c/y 里的 w/W 特例:
     //返回执行 [count]w 或 [count]W 后是否真的找到了下一个 word 起点.

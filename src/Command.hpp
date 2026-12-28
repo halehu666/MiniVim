@@ -36,11 +36,18 @@ enum class ActionKind {
     DeleteChar,         // [count]x: 删除光标处开始的 count 个字符
     DeleteCharBefore,   // [count]X: 删除光标前的 count 个字符
     ToggleCase,         // [count]~: 翻转当前行最多 count 个字符的大小写
+    Repeat,             // .: 重复上一次修改
+    Undo,               // u / U
+    Redo,               // <C-r>
+    VisualChar,         // v
+    VisualLine,         // V
     ScrollTop,          // zt: 当前行放到窗口最上方
     ScrollCenter,       // zz: 当前行放到窗口中间
     ScrollBottom,       // zb: 当前行放到窗口最下方
     ScrollViewDown,
     ScrollViewUp,
+    HalfPageDown,      // <C-d>
+    HalfPageUp,        // <C-u>
 
     // ===== 操作符(operator) =====
     Delete,             // d{motion}
@@ -52,6 +59,12 @@ enum class ActionKind {
     PutAfter,           // p
     PutBefore,          // P
 
+    // ===== 缩进 operator =====
+    IndentLeft,         // <{motion}
+    IndentRight,        // >{motion}
+    IndentLeftLine,     // <<
+    IndentRightLine,    // >>
+
     // ===== 搜索 =====
     EnterSearchForward, // /
     EnterSearchBackward,// ?
@@ -59,7 +72,12 @@ enum class ActionKind {
     SearchPrevious,      // N
 
     setMark,
-    JumpMark
+    JumpMark,
+
+    // ===== 命名寄存器与宏 =====
+    StartMacro,         // q{a-z}
+    PlayMacro,          // @{a-z}
+    PlayLastMacro       // Q
 };
 
 //EditorAction是在NormalMode下我们的Editor真正收到的指令.
@@ -83,8 +101,15 @@ struct EditorAction {
     bool has_count_{false};
 
     //替换命令需要知道要替换成哪个字符, 例如 rX 中保存 'X'.
-    //只有 kind_ == ReplaceChar 时才有意义.
+    //或者 ma / `a、q{a}、@{a} 中的字母.
+    //只有对应 kind_ 时才有意义.
     std::optional<char> character_{};
+
+    //"{register} 前缀选中的寄存器. 没有前缀时为空, 使用 unnamed register.
+    std::optional<char> register_{};
+
+    //text object: inner/outer 由对象前 i/a 决定, character_ 保存对象字符.
+    bool text_object_inner_{true};
 
     //说明: Basic 只给了 kind_ 和 motion_ 两个字段. 上面的字段都有默认值,
     //因此原来 {ActionKind::Move, motion} 这样的初始化仍然合法.
@@ -109,6 +134,9 @@ public:
 //如果按键是 count、前缀或等待中的字符,则返回默认的 EditorAction.
     EditorAction Feed(KeyEvent key);
 
+    //当前是否处于 Normal 命令的起点(没有 count、前缀、待处理 operator).
+    bool IsIdle() const;
+
 private:
     //解析器当前正在等待什么.
     //None   : 没有前缀,正在输入普通命令或数字
@@ -121,7 +149,10 @@ private:
         Z,
         Replace,
         MarkSet,
-        MarkJump
+        MarkJump,
+        Register,      // 已经按了 ", 等待 a-z
+        MacroStart,    // 已经按了 q, 等待 a-z
+        MacroPlay      // 已经按了 @, 等待 a-z
     };
 
     //把当前 count 和动作种类打包成 EditorAction,并清空解析状态.
@@ -154,6 +185,8 @@ private:
         Delete,
         Change,
         Yank,
+        IndentLeft,
+        IndentRight,
     };
     PendingOperator pending_operator_{PendingOperator::None};
     std::size_t operator_count_{1};
@@ -165,6 +198,13 @@ private:
 
     //当前前缀状态.
     Prefix prefix_{Prefix::None};
+
+    //已经通过 "a 选中的寄存器; 下一个完成的 EditorAction 会带走它.
+    std::optional<char> pending_register_{};
+
+    //operator 已经按了 i 或 a, 等待 text object 的对象字符.
+    bool pending_text_object_{false};
+    bool text_object_inner_{true};
 };
 
 } // namespace sjtu

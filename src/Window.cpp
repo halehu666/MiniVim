@@ -870,6 +870,33 @@ void Window::ScrollViewUp(const Buffer& buffer, std::size_t count) {
     KeepCursorInView(buffer);
 }
 
+void Window::HalfPage(const Buffer& buffer, std::size_t step, bool down) {
+    const std::size_t line_count = buffer.GetLineCount();
+    if (line_count == 0 || step == 0) {
+        return;
+    }
+
+    if (down) {
+        viewport_.top_ = std::min(viewport_.top_ + step, line_count - 1);
+        cursor_.row_ = std::min(cursor_.row_ + step, line_count - 1);
+    } else {
+        viewport_.top_ = viewport_.top_ > step ? viewport_.top_ - step : 0;
+        cursor_.row_ = cursor_.row_ > step ? cursor_.row_ - step : 0;
+    }
+
+    //半屏滚动也保留 curswant: 新行的目标列由 desired_column_ 决定.
+    const std::string& line = buffer.GetLineAt(cursor_.row_);
+    std::size_t column =
+        RenderColumnToBufferColumn(line, desired_column_);
+    if (line.empty()) {
+        column = 0;
+    } else if (column >= line.size()) {
+        column = line.size() - 1;
+    }
+    cursor_.column_ = column;
+    KeepCursorInView(buffer);
+}
+
 }
 
 // namespace sjtu

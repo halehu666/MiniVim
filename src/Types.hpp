@@ -45,6 +45,7 @@ enum class Mode {
     Insert,
     CommandLine,
     Search,
+    Visual,
 };
 
 //Normal模式里所有"只改变光标/视口、不直接修改文本"的移动.
@@ -75,7 +76,8 @@ enum class Motion {
     SearchForward,      // operator 后的 /: 输入搜索串后作为 motion
     SearchBackward,     // operator 后的 ?: 输入搜索串后作为 motion
     SearchNext,         // operator 后的 n
-    SearchPrevious      // operator 后的 N
+    SearchPrevious,     // operator 后的 N
+    TextObject          // operator 后的 i/a + 对象字符
 };
 
 } // namespace sjtu

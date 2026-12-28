@@ -46,6 +46,12 @@ EditorAction NormalModeParser::MakeExplicitAction(ActionKind kind,
     action.count_ = count == 0 ? 1 : count;
     action.has_count_ = has_count;
 
+    //如果之前用 "a 选了寄存器, 这个动作带走它.
+    action.register_ = pending_register_;
+    pending_register_.reset();
+    pending_text_object_ = false;
+    text_object_inner_ = true;
+
     //动作已经生成, 所有解析状态回到初始.
     count_ = 0;
     prefix_ = Prefix::None;
@@ -67,6 +73,15 @@ void NormalModeParser::Cancel() {
     pending_operator_ = PendingOperator::None;
     operator_count_ = 1;
     operator_has_count_ = false;
+    pending_register_.reset();
+    pending_text_object_ = false;
+    text_object_inner_ = true;
+}
+
+bool NormalModeParser::IsIdle() const {
+    return prefix_ == Prefix::None &&
+           pending_operator_ == PendingOperator::None &&
+           count_ == 0;
 }
 
 EditorAction NormalModeParser::FeedOperator(KeyEvent key) {
@@ -90,6 +105,26 @@ EditorAction NormalModeParser::FeedOperator(KeyEvent key) {
 
     const char value = key.value_;
 
+    //i/a 之后, 下一个字符就是 text object 的对象字符.
+    if (pending_text_object_) {
+        const bool valid =
+            value == 'w' || value == 'W' || value == 's' || value == 'p' ||
+            value == '(' || value == ')' || value == '[' || value == ']' ||
+            value == '{' || value == '}' || value == '<' || value == '>' ||
+            value == '"' || value == '\'' || value == '`' ||
+            value == 'b' || value == 'B';
+        if (!valid) {
+            Cancel();
+            return {};
+        }
+        const bool inner = text_object_inner_;
+        pending_text_object_ = false;
+        EditorAction action = EmitOperatorMotion(Motion::TextObject);
+        action.character_ = value;
+        action.text_object_inner_ = inner;
+        return action;
+    }
+
     //数字: 继续累积 motion 的 count. 单独按 0 是行首 motion.
     if (value >= '0' && value <= '9') {
         if (value == '0' && count_ == 0) {
@@ -108,11 +143,24 @@ EditorAction NormalModeParser::FeedOperator(KeyEvent key) {
         return {};
     }
 
-    // dd / cc / yy: 同一 operator 按两次, 变成整行操作.
-    if (value == 'd' || value == 'c' || value == 'y') {
+    // operator 后的 i/a: 开始 text object.
+    if ((value == 'i' || value == 'a') &&
+        (pending_operator_ == PendingOperator::Delete ||
+         pending_operator_ == PendingOperator::Change ||
+         pending_operator_ == PendingOperator::Yank)) {
+        pending_text_object_ = true;
+        text_object_inner_ = (value == 'i');
+        return {};
+    }
+
+    // dd / cc / yy / << / >>: 同一 operator 按两次, 变成整行操作.
+    if (value == 'd' || value == 'c' || value == 'y' ||
+        value == '<' || value == '>') {
         if ((pending_operator_ == PendingOperator::Delete && value == 'd') ||
             (pending_operator_ == PendingOperator::Change && value == 'c') ||
-            (pending_operator_ == PendingOperator::Yank && value == 'y')) {
+            (pending_operator_ == PendingOperator::Yank && value == 'y') ||
+            (pending_operator_ == PendingOperator::IndentLeft && value == '<') ||
+            (pending_operator_ == PendingOperator::IndentRight && value == '>')) {
             return EmitDoubledOperator();
         }
         Cancel();
@@ -156,6 +204,10 @@ EditorAction NormalModeParser::EmitOperatorMotion(Motion motion) {
         kind = ActionKind::Change;
     } else if (pending_operator_ == PendingOperator::Yank) {
         kind = ActionKind::Yank;
+    } else if (pending_operator_ == PendingOperator::IndentLeft) {
+        kind = ActionKind::IndentLeft;
+    } else if (pending_operator_ == PendingOperator::IndentRight) {
+        kind = ActionKind::IndentRight;
     }
 
     return MakeExplicitAction(kind, motion, total, has_count);
@@ -171,6 +223,10 @@ EditorAction NormalModeParser::EmitDoubledOperator() {
         kind = ActionKind::ChangeLine;
     } else if (pending_operator_ == PendingOperator::Yank) {
         kind = ActionKind::YankLine;
+    } else if (pending_operator_ == PendingOperator::IndentLeft) {
+        kind = ActionKind::IndentLeftLine;
+    } else if (pending_operator_ == PendingOperator::IndentRight) {
+        kind = ActionKind::IndentRightLine;
     }
 
     return MakeExplicitAction(kind, std::nullopt, total, has_count);
@@ -280,6 +336,31 @@ EditorAction NormalModeParser::Feed(KeyEvent key) {
         return {};
     }
 
+    // ---------- " 前缀: 选择命名寄存器, 后续命令完成时带走 ----------
+    if (prefix_ == Prefix::Register) {
+        if (key.code_ == KeyCode::Character &&
+            key.value_ >= 'a' && key.value_ <= 'z') {
+            pending_register_ = key.value_;
+            prefix_ = Prefix::None;
+            return {};
+        }
+        Cancel();
+        return {};
+    }
+    // ---------- q / @ 前缀: 等待宏寄存器字母 ----------
+    if (prefix_ == Prefix::MacroStart || prefix_ == Prefix::MacroPlay) {
+        if (key.code_ == KeyCode::Character &&
+            key.value_ >= 'a' && key.value_ <= 'z') {
+            EditorAction action = GenerateCommand(
+                prefix_ == Prefix::MacroStart ? ActionKind::StartMacro
+                                              : ActionKind::PlayMacro);
+            action.character_ = key.value_;
+            return action;
+        }
+        Cancel();
+        return {};
+    }
+
     // ---------- 4. 普通状态: Esc 取消所有正在输入的 count/前缀 ----------
     if (key.code_ == KeyCode::Escape) {
         Cancel();
@@ -297,6 +378,15 @@ EditorAction NormalModeParser::Feed(KeyEvent key) {
     }
     if(key.IsControl('Y')){
         return GenerateCommand(ActionKind::ScrollViewUp);
+    }
+    if(key.IsControl('D')){
+        return GenerateCommand(ActionKind::HalfPageDown);
+    }
+    if(key.IsControl('U')){
+        return GenerateCommand(ActionKind::HalfPageUp);
+    }
+    if(key.IsControl('R')){
+        return GenerateCommand(ActionKind::Redo);
     }
 
     const char value = key.value_;
@@ -330,6 +420,15 @@ EditorAction NormalModeParser::Feed(KeyEvent key) {
         return {};
     case 'r':
         prefix_ = Prefix::Replace;
+        return {};
+    case '"':
+        prefix_ = Prefix::Register;
+        return {};
+    case 'q':
+        prefix_ = Prefix::MacroStart;
+        return {};
+    case '@':
+        prefix_ = Prefix::MacroPlay;
         return {};
     default:
         break;
@@ -372,14 +471,33 @@ EditorAction NormalModeParser::Feed(KeyEvent key) {
     case 'X': return GenerateCommand(ActionKind::DeleteCharBefore);
     case '~': return GenerateCommand(ActionKind::ToggleCase);
     case 'J': return GenerateCommand(ActionKind::JoinLines);
+    case '.': return GenerateCommand(ActionKind::Repeat);
+    case 'u':
+    case 'U': return GenerateCommand(ActionKind::Undo);
+    case 'v': return GenerateCommand(ActionKind::VisualChar);
+    case 'V': return GenerateCommand(ActionKind::VisualLine);
     case 'm': 
         prefix_ = Prefix::MarkSet;
         return {};
     case '`':
         prefix_ = Prefix::MarkJump;
         return {};
+    case 'Q':
+        return MakeAction(ActionKind::PlayLastMacro);
 
     // ===== 操作符: d/c/y 先进入 pending 状态, 等 motion =====
+    case '<':
+        pending_operator_ = PendingOperator::IndentLeft;
+        operator_count_ = count_ == 0 ? 1 : count_;
+        operator_has_count_ = count_ != 0;
+        count_ = 0;
+        return {};
+    case '>':
+        pending_operator_ = PendingOperator::IndentRight;
+        operator_count_ = count_ == 0 ? 1 : count_;
+        operator_has_count_ = count_ != 0;
+        count_ = 0;
+        return {};
     case 'd':
         pending_operator_ = PendingOperator::Delete;
         operator_count_ = count_ == 0 ? 1 : count_;

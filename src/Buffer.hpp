@@ -29,6 +29,9 @@ public:
 
     std::size_t GetLineCount() const;
     const std::string& GetLineAt(std::size_t row) const;
+    //undo/redo 用: 保存和恢复全部文本行.
+    std::vector<std::string> SnapshotLines() const;
+    void RestoreLines(const std::vector<std::string>& lines);
     std::string GetDisplayName() const;
     bool IsModified() const ;
 

@@ -22,6 +22,11 @@ struct RenderState {
     std::string command_;
     std::string command_prefix_{":"};
     std::string message_;
+    bool number_{false};
+    bool relativenumber_{false};
+    bool visual_{false};
+    bool visual_linewise_{false};
+    Position visual_anchor_{};
 };
 
 class Renderer {

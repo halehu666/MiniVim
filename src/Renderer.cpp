@@ -1,6 +1,9 @@
 #include "Renderer.hpp"
 #include "TextLayout.hpp"
 
+#include <algorithm>
+#include <vector>
+
 namespace sjtu {
 
 //我们在Render中保留了所有需要用到控制序列的部分逻辑,你不应该修改它们.
@@ -23,6 +26,95 @@ std::string CursorSequence(std::size_t row, std::size_t column) {
     return "\x1b[" + std::to_string(row) + ';' + std::to_string(column) + 'H';
 }
 
+//返回某个可见行在 visual 选区中的字符区间.
+bool GetVisualSelection(const Buffer& buffer, const Window& window,
+                        const RenderState& state, std::size_t row,
+                        std::size_t& start, std::size_t& end) {
+    if (!state.visual_ || row >= buffer.GetLineCount()) {
+        return false;
+    }
+
+    Position anchor = state.visual_anchor_;
+    Position cursor = window.GetCursor();
+    if (cursor.row_ < anchor.row_ ||
+        (cursor.row_ == anchor.row_ && cursor.column_ < anchor.column_)) {
+        std::swap(anchor, cursor);
+    }
+    if (row < anchor.row_ || row > cursor.row_) {
+        return false;
+    }
+
+    const std::size_t line_size = buffer.GetLineAt(row).size();
+    if (state.visual_linewise_) {
+        start = 0;
+        end = line_size;
+        return true;
+    }
+
+    if (anchor.row_ == cursor.row_) {
+        start = anchor.column_;
+        end = cursor.column_;
+    } else if (row == anchor.row_) {
+        start = anchor.column_;
+        end = line_size;
+    } else if (row == cursor.row_) {
+        start = 0;
+        end = cursor.column_;
+    } else {
+        start = 0;
+        end = line_size;
+    }
+    return true;
+}
+
+//生成一行带选区高亮的显示文本. 选区内容用反显(交换前景/背景)表示.
+std::string VisualContent(std::string_view line, std::size_t left,
+                          std::size_t max_width, bool has_selection,
+                          std::size_t sel_start, std::size_t sel_end) {
+    std::string expanded;
+    std::vector<char> selected;
+    std::size_t column = 0;
+
+    for (std::size_t index = 0; index < line.size(); ++index) {
+        const char value = line[index];
+        const bool in_selection =
+            has_selection && index >= sel_start && index <= sel_end;
+        if (value == '\t') {
+            const std::size_t next = NextScreenColumn(column, value);
+            const std::size_t width = next - column;
+            expanded.append(width, ' ');
+            selected.insert(selected.end(), width, in_selection ? 1 : 0);
+            column = next;
+        } else {
+            expanded.push_back(value);
+            selected.push_back(in_selection ? 1 : 0);
+            ++column;
+        }
+    }
+
+    const std::size_t begin = std::min(left, expanded.size());
+    const std::size_t finish =
+        std::min(left + max_width, expanded.size());
+
+    std::string result;
+    bool active = false;
+    for (std::size_t i = begin; i < finish; ++i) {
+        const bool highlighted = selected[i] != 0;
+        if (highlighted && !active) {
+            result += "\x1b[7m";
+            active = true;
+        } else if (!highlighted && active) {
+            result += "\x1b[27m";
+            active = false;
+        }
+        result.push_back(expanded[i]);
+    }
+    if (active) {
+        result += "\x1b[27m";
+    }
+    return result;
+}
+
 }
 
 std::string Renderer::Render(const Buffer& buffer, const Window& window, const RenderState& state) const {
@@ -34,19 +126,110 @@ std::string Renderer::Render(const Buffer& buffer, const Window& window, const R
     auto& viewport = window.GetViewport();
     auto width = std::max<std::size_t>(viewport.columns_, 1);
 
+    //行号栏宽度: 至少 numberwidth=4, 并包含行号后的一个空格.
+    std::size_t number_gutter = 0;
+    if (state.number_ || state.relativenumber_) {
+        std::size_t digits = 1;
+        if (state.number_) {
+            digits = std::max(digits, std::to_string(buffer.GetLineCount()).size());
+        }
+        if (state.relativenumber_) {
+            digits = std::max(
+                digits,
+                std::to_string(std::max<std::size_t>(viewport.rows_, 1)).size());
+        }
+        number_gutter = std::max<std::size_t>(4, digits + 1);
+    }
+
     std::string frame;
     frame.reserve((viewport.rows_ + 1) * (width + 8));
     frame += "\x1b[?25l";
     frame += "\x1b[H";
 
+    const std::size_t body_width =
+        width > number_gutter ? width - number_gutter : 0;
+
     for (std::size_t screen_row = 0; screen_row < viewport.rows_; ++screen_row) {
         size_t r = viewport.top_ + screen_row;
-        std::string con = "";
-        if(r >= buffer.GetLineCount()) con = "~";
-        else con = ExpandForDisplay(buffer.GetLineAt(r));
-        if(viewport.left_ < con.size()) con = con.substr(viewport.left_,width);
-        else con = "";
-        AppendClearedLine(frame,con,width,true);
+        std::string gutter;
+        const bool fill = r >= buffer.GetLineCount();
+
+        if (fill) {
+            gutter.assign(number_gutter, ' ');
+        } else if (number_gutter > 0) {
+            const Position cursor = window.GetCursor();
+            const bool is_cursor = r == cursor.row_;
+            std::size_t value = 0;
+            bool left_align = false;
+
+            if (state.number_ && state.relativenumber_) {
+                if (is_cursor) {
+                    value = r + 1;
+                    left_align = true;
+                } else {
+                    value = r > cursor.row_ ? r - cursor.row_
+                                            : cursor.row_ - r;
+                }
+            } else if (state.number_) {
+                value = r + 1;
+            } else {
+                value = is_cursor
+                            ? 0
+                            : (r > cursor.row_ ? r - cursor.row_
+                                               : cursor.row_ - r);
+            }
+
+            std::string text = std::to_string(value);
+            const std::size_t field = number_gutter - 1;
+            if (text.size() < field) {
+                if (left_align) {
+                    text.append(field - text.size(), ' ');
+                } else {
+                    text.insert(0, field - text.size(), ' ');
+                }
+            }
+            gutter = text;
+            gutter.push_back(' ');
+        }
+
+        if (state.visual_) {
+            std::string content;
+            if (fill) {
+                content = body_width > 0 ? "~" : "";
+            } else {
+                std::size_t sel_start = 0;
+                std::size_t sel_end = 0;
+                const bool has_selection =
+                    GetVisualSelection(buffer, window, state, r, sel_start,
+                                       sel_end);
+                content = VisualContent(buffer.GetLineAt(r), viewport.left_,
+                                        body_width, has_selection, sel_start,
+                                        sel_end);
+            }
+
+            if (width <= number_gutter) {
+                frame.append(gutter.substr(0, width));
+                frame += "\x1b[K\r\n";
+            } else {
+                frame += gutter;
+                frame += content;
+                frame += "\x1b[K\r\n";
+            }
+            continue;
+        }
+
+        std::string content;
+        if (fill) {
+            content = "~";
+        } else {
+            content = ExpandForDisplay(buffer.GetLineAt(r));
+            if (viewport.left_ < content.size()) {
+                content = content.substr(viewport.left_, body_width);
+            } else {
+                content.clear();
+            }
+        }
+        AppendClearedLine(frame, gutter + content, width, true);
     }
 
     std::string bottom;
@@ -56,6 +239,8 @@ std::string Renderer::Render(const Buffer& buffer, const Window& window, const R
         bottom = state.message_;
     } else if (state.mode_ == Mode::Insert) {
         bottom = "-- INSERT --";
+    } else if (state.mode_ == Mode::Visual) {
+        bottom = state.visual_linewise_ ? "-- VISUAL LINE --" : "-- VISUAL --";
     }
     AppendClearedLine(frame, bottom, width, false);
     //这里是提示3中的部分
@@ -76,8 +261,8 @@ std::string Renderer::Render(const Buffer& buffer, const Window& window, const R
         else cursor_row = 1;
         int tmp = BufferColumnToRenderColumn(s,std::min(cursor.column_,s.size()));
         if(tmp >= viewport.left_)
-        cursor_column = tmp - viewport.left_ + 1;
-        else cursor_column = 1;
+        cursor_column = number_gutter + (tmp - viewport.left_) + 1;
+        else cursor_column = number_gutter + 1;
     }
     //计算cursor_row和cursor_column即可    
 

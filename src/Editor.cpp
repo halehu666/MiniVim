@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 
+#include "TextLayout.hpp"
+
 namespace sjtu {
 
 namespace {
@@ -193,6 +195,344 @@ bool ShouldAutoLinewise(const Buffer& buffer, const TextRange& range) {
         std::min(end_column, end_line.size())));
 }
 
+// >{motion} / <{motion} / >> / << 的缩进实现.
+// 右移: 前导空白替换成 W + 4 个空格.
+// 左移: 前导空白替换成 max(0, W - 4) 个空格.
+void ApplyIndentRange(Buffer& buffer, Window& window, const TextRange& range,
+                      bool right) {
+    if (!range.linewise && RangeIsEmpty(buffer, range)) {
+        return;
+    }
+
+    std::size_t first_row = range.start.row_;
+    std::size_t last_row = range.end.row_;
+
+    // Exclusive 字符级范围终点在较后行的第 0 列时, 终点行不包含在范围内.
+    if (!range.linewise && first_row < last_row &&
+        !range.inclusive && range.end.column_ == 0) {
+        --last_row;
+    }
+
+    for (std::size_t row = first_row; row <= last_row; ++row) {
+        const std::string old_line = buffer.GetLineAt(row);
+
+        // 真正的空行保持为空.
+        if (old_line.empty()) {
+            continue;
+        }
+
+        std::size_t prefix_end = 0;
+        std::size_t width = 0;
+        while (prefix_end < old_line.size() &&
+               (old_line[prefix_end] == ' ' || old_line[prefix_end] == '\t')) {
+            width = NextScreenColumn(width, old_line[prefix_end]);
+            ++prefix_end;
+        }
+
+        const std::size_t new_width =
+            right ? width + 4 : (width > 4 ? width - 4 : 0);
+
+        std::string new_line(new_width, ' ');
+        new_line += old_line.substr(prefix_end);
+
+        if (new_line != old_line) {
+            buffer.SetLine(row, std::move(new_line));
+        }
+    }
+
+    // 即使没有实际修改文本, 也要把光标放到第一条受影响行的 ^ 位置.
+    const std::string& first_line = buffer.GetLineAt(first_row);
+    const std::size_t column = FirstNonBlankColumn(first_line);
+    window.SetCursor(buffer, {first_row, column}, false);
+}
+
+bool IsTextObjectWordChar(char value) {
+    return std::isalnum(static_cast<unsigned char>(value)) || value == '_';
+}
+
+bool IsTextObjectSpace(char value) {
+    return value == ' ' || value == '\t';
+}
+
+//计算 operator + text object 的 range. 只做常用对象的简化实现.
+std::optional<TextRange> FindTextObjectRange(const Buffer& buffer,
+                                             Position origin, char object,
+                                             bool inner, std::size_t count) {
+    (void)count;
+    if (origin.row_ >= buffer.GetLineCount()) {
+        return std::nullopt;
+    }
+    const std::string& line = buffer.GetLineAt(origin.row_);
+
+    //段落对象是整行范围的.
+    if (object == 'p') {
+        std::size_t first = origin.row_;
+        std::size_t last = origin.row_;
+        if (line.empty()) {
+            if (!inner) {
+                while (last + 1 < buffer.GetLineCount() &&
+                       buffer.GetLineAt(last + 1).empty()) {
+                    ++last;
+                }
+            }
+            TextRange range;
+            range.start = {first, 0};
+            range.end = {last, 0};
+            range.linewise = true;
+            return range;
+        }
+        while (first > 0 && !buffer.GetLineAt(first - 1).empty()) {
+            --first;
+        }
+        while (last + 1 < buffer.GetLineCount() &&
+               !buffer.GetLineAt(last + 1).empty()) {
+            ++last;
+        }
+        if (!inner) {
+            while (last + 1 < buffer.GetLineCount() &&
+                   buffer.GetLineAt(last + 1).empty()) {
+                ++last;
+            }
+        }
+        TextRange range;
+        range.start = {first, 0};
+        range.end = {last, 0};
+        range.linewise = true;
+        return range;
+    }
+
+    if (line.empty()) {
+        return std::nullopt;
+    }
+    if (origin.column_ >= line.size()) {
+        origin.column_ = line.size() - 1;
+    }
+
+    if (object == 'w' || object == 'W') {
+        const bool big_word = object == 'W';
+        auto word_class = [big_word](char value) {
+            if (IsTextObjectSpace(value)) {
+                return 1;
+            }
+            if (big_word) {
+                return 2;
+            }
+            return IsTextObjectWordChar(value) ? 2 : 0;
+        };
+
+        const std::size_t column = origin.column_;
+        const int current_class = word_class(line[column]);
+        std::size_t start = column;
+        std::size_t end = column;
+
+        if (current_class == 1) {
+            while (start > 0 && word_class(line[start - 1]) == 1) {
+                --start;
+            }
+            while (end + 1 < line.size() && word_class(line[end + 1]) == 1) {
+                ++end;
+            }
+            if (!inner) {
+                std::size_t next = end + 1;
+                if (next < line.size()) {
+                    const int cls = word_class(line[next]);
+                    while (next < line.size() && word_class(line[next]) == cls) {
+                        end = next;
+                        ++next;
+                    }
+                }
+            }
+        } else {
+            while (start > 0 &&
+                   word_class(line[start - 1]) == current_class) {
+                --start;
+            }
+            while (end + 1 < line.size() &&
+                   word_class(line[end + 1]) == current_class) {
+                ++end;
+            }
+            if (!inner) {
+                if (end + 1 < line.size() &&
+                    word_class(line[end + 1]) == 1) {
+                    while (end + 1 < line.size() &&
+                           word_class(line[end + 1]) == 1) {
+                        ++end;
+                    }
+                } else {
+                    while (start > 0 && word_class(line[start - 1]) == 1) {
+                        --start;
+                    }
+                }
+            }
+        }
+
+        TextRange range;
+        range.start = {origin.row_, start};
+        range.end = {origin.row_, end};
+        range.inclusive = true;
+        return range;
+    }
+
+    if (object == 's') {
+        std::size_t start = 0;
+        for (std::size_t i = origin.column_; i > 0; --i) {
+            const char value = line[i - 1];
+            if (value == '.' || value == '!' || value == '?') {
+                start = i;
+                break;
+            }
+        }
+        while (start < line.size() && IsTextObjectSpace(line[start])) {
+            ++start;
+        }
+        std::size_t end = line.size();
+        for (std::size_t i = origin.column_; i < line.size(); ++i) {
+            const char value = line[i];
+            if (value == '.' || value == '!' || value == '?') {
+                end = i;
+                break;
+            }
+        }
+        if (!inner) {
+            while (end + 1 < line.size() &&
+                   IsTextObjectSpace(line[end + 1])) {
+                ++end;
+            }
+        }
+        if (start > end) {
+            return std::nullopt;
+        }
+        TextRange range;
+        range.start = {origin.row_, start};
+        range.end = {origin.row_, end};
+        range.inclusive = true;
+        return range;
+    }
+
+    char open = 0;
+    char close = 0;
+    switch (object) {
+    case '(':
+    case ')':
+    case 'b':
+        open = '(';
+        close = ')';
+        break;
+    case '[':
+    case ']':
+        open = '[';
+        close = ']';
+        break;
+    case '{':
+    case '}':
+    case 'B':
+        open = '{';
+        close = '}';
+        break;
+    case '<':
+    case '>':
+        open = '<';
+        close = '>';
+        break;
+    default:
+        break;
+    }
+
+    if (open != 0) {
+        std::size_t left = origin.column_;
+        if (left < line.size() && line[left] == close && left > 0) {
+            --left;
+        }
+        std::size_t open_pos = std::string::npos;
+        int depth = 0;
+        for (std::size_t i = left + 1; i-- > 0;) {
+            if (line[i] == close) {
+                ++depth;
+            } else if (line[i] == open) {
+                if (depth == 0) {
+                    open_pos = i;
+                    break;
+                }
+                --depth;
+            }
+        }
+        if (open_pos == std::string::npos) {
+            return std::nullopt;
+        }
+
+        std::size_t close_pos = std::string::npos;
+        depth = 0;
+        for (std::size_t i = open_pos + 1; i < line.size(); ++i) {
+            if (line[i] == open) {
+                ++depth;
+            } else if (line[i] == close) {
+                if (depth == 0) {
+                    close_pos = i;
+                    break;
+                }
+                --depth;
+            }
+        }
+        if (close_pos == std::string::npos) {
+            return std::nullopt;
+        }
+        std::size_t start = inner ? open_pos + 1 : open_pos;
+        std::size_t end = inner ? close_pos - 1 : close_pos;
+        if (inner && open_pos + 1 >= close_pos) {
+            return std::nullopt;
+        }
+        TextRange range;
+        range.start = {origin.row_, start};
+        range.end = {origin.row_, end};
+        range.inclusive = true;
+        return range;
+    }
+
+    if (object == '"' || object == '\'' || object == '`') {
+        std::vector<std::size_t> positions;
+        for (std::size_t i = 0; i < line.size(); ++i) {
+            if (line[i] == object) {
+                positions.push_back(i);
+            }
+        }
+        bool found = false;
+        std::size_t left = 0;
+        std::size_t right = 0;
+        for (std::size_t i = 0; i + 1 < positions.size(); i += 2) {
+            if (origin.column_ >= positions[i] &&
+                origin.column_ <= positions[i + 1]) {
+                left = positions[i];
+                right = positions[i + 1];
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            for (std::size_t i = 0; i + 1 < positions.size(); i += 2) {
+                if (positions[i] > origin.column_) {
+                    left = positions[i];
+                    right = positions[i + 1];
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            return std::nullopt;
+        }
+        if (inner && left + 1 >= right) {
+            return std::nullopt;
+        }
+        TextRange range;
+        range.start = {origin.row_, inner ? left + 1 : left};
+        range.end = {origin.row_, inner ? right - 1 : right};
+        range.inclusive = true;
+        return range;
+    }
+
+    return std::nullopt;
+}
+
 //把字符串按 '\n' 切成多行, 保留空字符串行.
 std::vector<std::string> SplitLines(const std::string& text) {
     std::vector<std::string> lines(1);
@@ -204,6 +544,106 @@ std::vector<std::string> SplitLines(const std::string& text) {
         }
     }
     return lines;
+}
+
+//把一个按键编码成宏寄存器里的字符.
+//Esc -> 0x1b, Enter -> '\n', Backspace -> '\b', Delete -> 0x7f.
+void AppendMacroKey(std::string& text, KeyEvent key) {
+    switch (key.code_) {
+    case KeyCode::Character:
+        text.push_back(key.value_);
+        break;
+    case KeyCode::Escape:
+        text.push_back('\x1b');
+        break;
+    case KeyCode::Enter:
+        text.push_back('\n');
+        break;
+    case KeyCode::Backspace:
+        text.push_back('\b');
+        break;
+    case KeyCode::Delete:
+        text.push_back('\x7f');
+        break;
+    default:
+        break;
+    }
+}
+
+//判断 action 是否是指入 Insert 的命令(i/I/a/A/o/O).
+bool IsInsertCommandAction(ActionKind kind) {
+    switch (kind) {
+    case ActionKind::InsertBefore:
+    case ActionKind::InsertAfter:
+    case ActionKind::InsertAtFirstNonBlank:
+    case ActionKind::InsertAtLineEnd:
+    case ActionKind::OpenLineBelow:
+    case ActionKind::OpenLineAbove:
+        return true;
+    default:
+        return false;
+    }
+}
+
+//判断 action 是否是可以用 . 重复的普通修改命令.
+bool IsRepeatableModification(ActionKind kind) {
+    switch (kind) {
+    case ActionKind::Delete:
+    case ActionKind::DeleteLine:
+    case ActionKind::DeleteChar:
+    case ActionKind::DeleteCharBefore:
+    case ActionKind::ReplaceChar:
+    case ActionKind::JoinLines:
+    case ActionKind::ToggleCase:
+    case ActionKind::PutAfter:
+    case ActionKind::PutBefore:
+    case ActionKind::IndentLeft:
+    case ActionKind::IndentRight:
+    case ActionKind::IndentLeftLine:
+    case ActionKind::IndentRightLine:
+        return true;
+    default:
+        return false;
+    }
+}
+
+//i/I/a/A/o/O 对应的插入命令字符.
+char InsertCommandForAction(ActionKind kind) {
+    switch (kind) {
+    case ActionKind::InsertBefore: return 'i';
+    case ActionKind::InsertAfter: return 'a';
+    case ActionKind::InsertAtFirstNonBlank: return 'I';
+    case ActionKind::InsertAtLineEnd: return 'A';
+    case ActionKind::OpenLineBelow: return 'o';
+    case ActionKind::OpenLineAbove: return 'O';
+    default: return 0;
+    }
+}
+
+//把寄存器里的宏文本解码回按键序列.
+std::vector<KeyEvent> DecodeMacroKeys(const std::string& text) {
+    std::vector<KeyEvent> keys;
+    for (char value : text) {
+        switch (value) {
+        case '\x1b':
+            keys.push_back(KeyEvent{KeyCode::Escape, 0});
+            break;
+        case '\n':
+        case '\r':
+            keys.push_back(KeyEvent{KeyCode::Enter, 0});
+            break;
+        case '\b':
+            keys.push_back(KeyEvent{KeyCode::Backspace, 0});
+            break;
+        case '\x7f':
+            keys.push_back(KeyEvent{KeyCode::Delete, 0});
+            break;
+        default:
+            keys.push_back(KeyEvent::Character(value));
+            break;
+        }
+    }
+    return keys;
 }
 
 } // namespace
@@ -241,6 +681,11 @@ void Editor::RefreshScreen() {
     st.command_ = command_;
     st.command_prefix_ = mode_ == Mode::Search ? (search_backward_ ? "?" : "/") : ":";
     st.message_ = message_;
+    st.number_ = number_;
+    st.relativenumber_ = relativenumber_;
+    st.visual_ = mode_ == Mode::Visual;
+    st.visual_linewise_ = visual_linewise_;
+    st.visual_anchor_ = visual_anchor_;
 
     std::string frame = renderer_.Render(buffer_, window_, st);
     terminal_.WriteOutput(frame);
@@ -255,6 +700,31 @@ void Editor::ProcessKey(KeyEvent key) {
         return;
     }
 
+    //宏录制期间记录每一个按键; Normal 命令起点的 q 用来结束录制.
+    if (recording_ && !replaying_macro_) {
+        if (mode_ == Mode::Normal && key.code_ == KeyCode::Character &&
+            key.value_ == 'q' && normal_parser_.IsIdle()) {
+            StopMacro();
+            return;
+        }
+        RecordMacroKey(key);
+    }
+
+    //每次进入 Normal 命令起点时, 结算上一条修改并开始新的 undo 快照.
+    if (mode_ == Mode::Normal && normal_parser_.IsIdle()) {
+        if (have_pending_snapshot_) {
+            Snapshot current = CaptureSnapshot();
+            if (current.lines != pending_snapshot_.lines) {
+                undo_stack_.push_back(pending_snapshot_);
+                redo_stack_.clear();
+            }
+            pending_snapshot_ = std::move(current);
+        } else {
+            pending_snapshot_ = CaptureSnapshot();
+            have_pending_snapshot_ = true;
+        }
+    }
+
     if (mode_ == Mode::Search) {
         HandleSearch(key);
         return;
@@ -267,6 +737,10 @@ void Editor::ProcessKey(KeyEvent key) {
         HandleInsert(key);
         return;
     }
+    if (mode_ == Mode::Visual) {
+        HandleVisual(key);
+        return;
+    }
 
     //Normal 模式下,每次按键都清除上一次的提示信息.
     //例如上次 :q 失败提示"有修改",按下一个键后提示消失.
@@ -275,6 +749,11 @@ void Editor::ProcessKey(KeyEvent key) {
 }
 
 void Editor::Execute(const EditorAction& action) {
+    //记录最近一次修改, 供 . 使用. . 自己不再覆盖该记录.
+    if (action.kind_ != ActionKind::Repeat) {
+        SaveRepeatState(action);
+    }
+
     //根据Action的种类调用对应模块
     switch (action.kind_) {
     case ActionKind::None:
@@ -363,15 +842,35 @@ void Editor::Execute(const EditorAction& action) {
         return;
 
     case ActionKind::DeleteChar:
-        DeleteCharacter(action.count_);
+        DeleteCharacter(action.count_, action.register_);
         return;
 
     case ActionKind::DeleteCharBefore:
-        DeleteCharacterBefore(action.count_);
+        DeleteCharacterBefore(action.count_, action.register_);
         return;
 
     case ActionKind::ToggleCase:
         ToggleCase(action.count_);
+        return;
+
+    case ActionKind::Repeat:
+        RepeatLastChange(action.count_, action.has_count_);
+        return;
+
+    case ActionKind::Undo:
+        PerformUndo();
+        return;
+
+    case ActionKind::Redo:
+        PerformRedo();
+        return;
+
+    case ActionKind::VisualChar:
+        EnterVisual(false, action.count_, action.has_count_);
+        return;
+
+    case ActionKind::VisualLine:
+        EnterVisual(true, action.count_, action.has_count_);
         return;
 
     // ===== 本批新增的窗口滚动动作 =====
@@ -396,38 +895,69 @@ void Editor::Execute(const EditorAction& action) {
         window_.ScrollViewUp(buffer_, action.count_);
         return;
 
+    case ActionKind::HalfPageDown:
+    case ActionKind::HalfPageUp: {
+        const std::size_t height =
+            std::max<std::size_t>(window_.GetViewport().rows_, 1);
+        const std::size_t step =
+            action.has_count_ ? action.count_
+                              : std::max<std::size_t>(1, height / 2);
+        window_.HalfPage(buffer_, step, action.kind_ == ActionKind::HalfPageDown);
+        return;
+    }
+
     // ===== d/c/y 操作符 =====
     case ActionKind::Delete:
     case ActionKind::Change:
     case ActionKind::Yank:
+        if (action.motion_ == Motion::TextObject) {
+            ExecuteTextObjectOperator(
+                action.kind_, action.character_.value(),
+                action.text_object_inner_, action.count_, action.register_);
+            return;
+        }
         ExecuteOperator(action.kind_, action.motion_.value(),
-                        action.count_, action.has_count_);
+                        action.count_, action.has_count_, action.register_);
         return;
 
     case ActionKind::DeleteLine:
     case ActionKind::ChangeLine:
     case ActionKind::YankLine:
-        ExecuteLineOperator(action.kind_, action.count_);
+        ExecuteLineOperator(action.kind_, action.count_, action.register_);
+        return;
+
+    // ===== 缩进 operator =====
+    case ActionKind::IndentLeft:
+    case ActionKind::IndentRight:
+        ExecuteOperator(action.kind_, action.motion_.value(),
+                        action.count_, action.has_count_, action.register_);
+        return;
+
+    case ActionKind::IndentLeftLine:
+    case ActionKind::IndentRightLine:
+        ExecuteLineOperator(action.kind_, action.count_, action.register_);
         return;
 
     case ActionKind::PutAfter:
-        PutRegister(false, action.count_);
+        PutRegister(false, action.count_, action.register_);
         return;
 
     case ActionKind::PutBefore:
-        PutRegister(true, action.count_);
+        PutRegister(true, action.count_, action.register_);
         return;
 
     // ===== 搜索 =====
     case ActionKind::EnterSearchForward:
         //普通搜索, 不是 d/c/y 的 motion.
         operator_search_pending_ = false;
+        operator_search_register_.reset();
         StartSearch(false);
         return;
 
     case ActionKind::EnterSearchBackward:
         //普通搜索, 不是 d/c/y 的 motion.
         operator_search_pending_ = false;
+        operator_search_register_.reset();
         StartSearch(true);
         return;
 
@@ -443,6 +973,21 @@ void Editor::Execute(const EditorAction& action) {
         return;
     case ActionKind::JumpMark:
         JumpMark(action.character_.value());
+        return;
+
+    // ===== 宏录制和回放 =====
+    case ActionKind::StartMacro:
+        StartMacro(action.character_.value());
+        return;
+
+    case ActionKind::PlayMacro:
+        ExecuteMacro(action.character_.value(), action.count_);
+        return;
+
+    case ActionKind::PlayLastMacro:
+        if (last_recorded_register_ != 0) {
+            ExecuteMacro(last_recorded_register_, action.count_);
+        }
         return;
     }
 }
@@ -580,6 +1125,11 @@ void Editor::LeaveInsert() {
     const std::size_t count = insert_count_;
     const std::vector<KeyEvent> keys = insert_keys_;
 
+    //记录插入内容, 供 . 重复插入命令时重放.
+    if (repeat_kind_ == RepeatKind::Insert) {
+        last_insert_keys_ = keys;
+    }
+
     insert_recording_ = false;
     insert_command_ = 0;
     insert_count_ = 1;
@@ -588,6 +1138,410 @@ void Editor::LeaveInsert() {
     if (count > 1) {
         RepeatInsertSessions(command, keys, count - 1);
     }
+}
+
+void Editor::SaveRepeatState(const EditorAction& action) {
+    if (IsInsertCommandAction(action.kind_)) {
+        last_change_ = action;
+        repeat_kind_ = RepeatKind::Insert;
+        last_insert_keys_.clear();
+        return;
+    }
+    if (IsRepeatableModification(action.kind_)) {
+        last_change_ = action;
+        repeat_kind_ = RepeatKind::Action;
+    }
+}
+
+void Editor::RepeatLastChange(std::size_t count, bool has_count) {
+    if (!last_change_.has_value()) {
+        return;
+    }
+
+    if (repeat_kind_ == RepeatKind::Insert) {
+        const EditorAction original = *last_change_;
+        const std::vector<KeyEvent> keys = last_insert_keys_;
+        const char command = InsertCommandForAction(original.kind_);
+        const std::size_t repeat_count =
+            has_count ? count : original.count_;
+
+        //先执行第一遍插入命令, 再重放输入内容.
+        EditorAction first = original;
+        first.count_ = 1;
+        first.has_count_ = false;
+        Execute(first);
+        for (const KeyEvent& key : keys) {
+            HandleInsert(key);
+        }
+        LeaveInsert();
+
+        //count 大于 1 时, 继续重复剩余 session.
+        if (repeat_count > 1) {
+            RepeatInsertSessions(command, keys, repeat_count - 1);
+        }
+
+        //恢复原始记录, 保证再次按 . 仍然使用同一个 count.
+        last_change_ = original;
+        repeat_kind_ = RepeatKind::Insert;
+        last_insert_keys_ = keys;
+        return;
+    }
+
+    //普通修改命令: 直接重新执行保存的 Action.
+    EditorAction copy = *last_change_;
+    if (has_count) {
+        copy.count_ = count;
+        copy.has_count_ = true;
+    }
+    Execute(copy);
+}
+
+Editor::Snapshot Editor::CaptureSnapshot() const {
+    return Snapshot{buffer_.SnapshotLines(), window_.GetCursor()};
+}
+
+void Editor::PerformUndo() {
+    if (undo_stack_.empty()) {
+        have_pending_snapshot_ = false;
+        return;
+    }
+    if (!have_pending_snapshot_) {
+        pending_snapshot_ = CaptureSnapshot();
+        have_pending_snapshot_ = true;
+    }
+
+    redo_stack_.push_back(pending_snapshot_);
+    Snapshot state = undo_stack_.back();
+    undo_stack_.pop_back();
+    buffer_.RestoreLines(state.lines);
+    window_.SetCursor(buffer_, state.cursor, false);
+    have_pending_snapshot_ = false;
+}
+
+void Editor::PerformRedo() {
+    if (redo_stack_.empty()) {
+        have_pending_snapshot_ = false;
+        return;
+    }
+    if (!have_pending_snapshot_) {
+        pending_snapshot_ = CaptureSnapshot();
+        have_pending_snapshot_ = true;
+    }
+
+    undo_stack_.push_back(pending_snapshot_);
+    Snapshot state = redo_stack_.back();
+    redo_stack_.pop_back();
+    buffer_.RestoreLines(state.lines);
+    window_.SetCursor(buffer_, state.cursor, false);
+    have_pending_snapshot_ = false;
+}
+
+// ===================== Visual 模式 =====================
+
+void Editor::EnterVisual(bool linewise, std::size_t count, bool has_count) {
+    const Position cursor = window_.GetCursor();
+    bool use_linewise = linewise;
+    std::size_t total = has_count ? count : 1;
+
+    if (has_count && visual_has_last_) {
+        use_linewise = visual_last_linewise_;
+        total = visual_last_size_ * count;
+    }
+    total = std::max<std::size_t>(total, 1);
+
+    visual_linewise_ = use_linewise;
+    visual_anchor_ = cursor;
+    visual_count_ = 0;
+    visual_g_pending_ = false;
+
+    if (use_linewise) {
+        const std::size_t row = std::min(
+            cursor.row_ + total - 1, buffer_.GetLineCount() - 1);
+        window_.SetCursor(buffer_, {row, cursor.column_}, false);
+    } else {
+        const std::string& line = buffer_.GetLineAt(cursor.row_);
+        std::size_t column = cursor.column_;
+        if (!line.empty()) {
+            column = std::min(column + total - 1, line.size() - 1);
+        }
+        window_.SetCursor(buffer_, {cursor.row_, column}, false);
+    }
+    mode_ = Mode::Visual;
+    message_.clear();
+}
+
+void Editor::LeaveVisual() {
+    mode_ = Mode::Normal;
+    visual_count_ = 0;
+    visual_g_pending_ = false;
+}
+
+void Editor::UpdateVisualLast() {
+    Position start = visual_anchor_;
+    Position end = window_.GetCursor();
+    if (end.row_ < start.row_ ||
+        (end.row_ == start.row_ && end.column_ < start.column_)) {
+        std::swap(start, end);
+    }
+
+    std::size_t size = 1;
+    if (visual_linewise_) {
+        size = end.row_ - start.row_ + 1;
+    } else if (start.row_ == end.row_) {
+        size = end.column_ - start.column_ + 1;
+    } else {
+        size = buffer_.GetLineAt(start.row_).size() - start.column_;
+        for (std::size_t row = start.row_ + 1; row < end.row_; ++row) {
+            size += buffer_.GetLineAt(row).size() + 1;
+        }
+        size += end.column_ + 1;
+        size += end.row_ - start.row_;
+    }
+
+    visual_has_last_ = true;
+    visual_last_linewise_ = visual_linewise_;
+    visual_last_size_ = std::max<std::size_t>(size, 1);
+}
+
+void Editor::ApplyVisualOperator(char op) {
+    Position start = visual_anchor_;
+    Position end = window_.GetCursor();
+    if (end.row_ < start.row_ ||
+        (end.row_ == start.row_ && end.column_ < start.column_)) {
+        std::swap(start, end);
+    }
+    UpdateVisualLast();
+
+    TextRange range;
+    if (visual_linewise_) {
+        range.start = {start.row_, 0};
+        range.end = {end.row_, 0};
+        range.linewise = true;
+        range.inclusive = false;
+    } else {
+        range.start = start;
+        range.end = end;
+        range.linewise = false;
+        range.inclusive = true;
+    }
+
+    if (op == '~') {
+        const std::size_t first = range.start.row_;
+        const std::size_t last = range.end.row_;
+        for (std::size_t row = first; row <= last; ++row) {
+            std::string line = buffer_.GetLineAt(row);
+            std::size_t from = 0;
+            std::size_t to = line.size();
+            if (!visual_linewise_) {
+                if (row == range.start.row_) {
+                    from = range.start.column_;
+                }
+                if (row == range.end.row_ && range.end.column_ < line.size()) {
+                    to = range.end.column_ + 1;
+                }
+            }
+            bool changed = false;
+            for (std::size_t i = from; i < to && i < line.size(); ++i) {
+                const unsigned char value =
+                    static_cast<unsigned char>(line[i]);
+                if (std::islower(value)) {
+                    line[i] = static_cast<char>(std::toupper(value));
+                    changed = true;
+                } else if (std::isupper(value)) {
+                    line[i] = static_cast<char>(std::tolower(value));
+                    changed = true;
+                }
+            }
+            if (changed) {
+                buffer_.SetLine(row, std::move(line));
+            }
+        }
+        window_.SetCursor(buffer_, range.start, false);
+        LeaveVisual();
+        return;
+    }
+
+    if (op == '<' || op == '>') {
+        TextRange indent_range;
+        indent_range.start = {range.start.row_, 0};
+        indent_range.end = {range.end.row_, 0};
+        indent_range.linewise = true;
+        ApplyIndentRange(buffer_, window_, indent_range, op == '>');
+        LeaveVisual();
+        return;
+    }
+
+    RegisterEntry& target = RegisterFor(std::nullopt);
+
+    if (range.linewise) {
+        const std::string text = ExtractRangeText(buffer_, range);
+        if (op == 'y') {
+            target = {text, true};
+            window_.SetCursor(buffer_, range.start, false);
+            LeaveVisual();
+            return;
+        }
+        if (op == 'd') {
+            target = {text, true};
+            const Position next =
+                DeleteLineRange(buffer_, range.start.row_, range.end.row_);
+            window_.SetCursor(buffer_, next, false);
+            LeaveVisual();
+            return;
+        }
+        if (op == 'c') {
+            target = {text, true};
+            const Position next =
+                ChangeLineRange(buffer_, range.start.row_, range.end.row_);
+            LeaveVisual();
+            EnterInsert(next);
+            return;
+        }
+    }
+
+    const bool empty = RangeIsEmpty(buffer_, range);
+    if (op == 'y') {
+        if (!empty) {
+            const std::string text = ExtractRangeText(buffer_, range);
+            target = {text, false};
+        }
+        window_.SetCursor(buffer_, range.start, false);
+        LeaveVisual();
+        return;
+    }
+    if (op == 'd') {
+        if (!empty) {
+            const std::string text = ExtractRangeText(buffer_, range);
+            target = {text, false};
+            DeleteCharRange(buffer_, range);
+        }
+        window_.SetCursor(buffer_, range.start, false);
+        LeaveVisual();
+        return;
+    }
+    if (op == 'c') {
+        if (!empty) {
+            const std::string text = ExtractRangeText(buffer_, range);
+            target = {text, false};
+            DeleteCharRange(buffer_, range);
+        }
+        const Position position = range.start;
+        LeaveVisual();
+        EnterInsert(position);
+        return;
+    }
+    LeaveVisual();
+}
+
+void Editor::HandleVisual(KeyEvent key) {
+    if (key.code_ == KeyCode::Escape) {
+        UpdateVisualLast();
+        LeaveVisual();
+        return;
+    }
+    if (key.code_ != KeyCode::Character) {
+        return;
+    }
+
+    const char value = key.value_;
+
+    if (visual_g_pending_) {
+        visual_g_pending_ = false;
+        if (value == 'g') {
+            const std::size_t count = visual_count_ == 0 ? 1 : visual_count_;
+            window_.ApplyMotion(buffer_, Motion::FileStart, count,
+                                visual_count_ != 0);
+            visual_count_ = 0;
+            return;
+        }
+        if (value == 'e') {
+            const std::size_t count = visual_count_ == 0 ? 1 : visual_count_;
+            window_.ApplyMotion(buffer_, Motion::WordEndBackward, count,
+                                visual_count_ != 0);
+            visual_count_ = 0;
+            return;
+        }
+        if (value == 'E') {
+            const std::size_t count = visual_count_ == 0 ? 1 : visual_count_;
+            window_.ApplyMotion(buffer_, Motion::BigWordEndBackward, count,
+                                visual_count_ != 0);
+            visual_count_ = 0;
+            return;
+        }
+    }
+
+    if (value == 'v' || value == 'V') {
+        if (value == 'v') {
+            if (visual_linewise_) {
+                visual_linewise_ = false;
+            } else {
+                UpdateVisualLast();
+                LeaveVisual();
+                return;
+            }
+        } else {
+            if (visual_linewise_) {
+                UpdateVisualLast();
+                LeaveVisual();
+                return;
+            }
+            visual_linewise_ = true;
+        }
+        visual_count_ = 0;
+        return;
+    }
+
+    if (value == 'd' || value == 'c' || value == 'y' ||
+        value == '~' || value == '<' || value == '>') {
+        ApplyVisualOperator(value);
+        return;
+    }
+
+    if (value >= '1' && value <= '9') {
+        const std::size_t digit = static_cast<std::size_t>(value - '0');
+        visual_count_ = visual_count_ == 0 ? digit : visual_count_ * 10 + digit;
+        return;
+    }
+    if (value == '0') {
+        if (visual_count_ == 0) {
+            window_.ApplyMotion(buffer_, Motion::LineStart, 1, false);
+        } else {
+            visual_count_ *= 10;
+        }
+        return;
+    }
+    if (value == 'g') {
+        visual_g_pending_ = true;
+        return;
+    }
+
+    Motion motion;
+    bool valid = true;
+    switch (value) {
+    case 'h': motion = Motion::Left; break;
+    case 'j': motion = Motion::Down; break;
+    case 'k': motion = Motion::Up; break;
+    case 'l': motion = Motion::Right; break;
+    case 'w': motion = Motion::WordForward; break;
+    case 'e': motion = Motion::WordEnd; break;
+    case 'b': motion = Motion::WordBackward; break;
+    case 'W': motion = Motion::BigWordForward; break;
+    case 'E': motion = Motion::BigWordEnd; break;
+    case 'B': motion = Motion::BigWordBackward; break;
+    case '$': motion = Motion::LineEnd; break;
+    case '^': motion = Motion::FirstNonBlank; break;
+    case 'G': motion = Motion::FileEnd; break;
+    case '%': motion = Motion::Percent; break;
+    default: valid = false; break;
+    }
+    if (!valid) {
+        visual_count_ = 0;
+        return;
+    }
+
+    const std::size_t count = visual_count_ == 0 ? 1 : visual_count_;
+    window_.ApplyMotion(buffer_, motion, count, visual_count_ != 0);
+    visual_count_ = 0;
 }
 
 // ===================== 以下为本批新增的 Normal 编辑动作 =====================
@@ -728,7 +1682,7 @@ void Editor::ReplaceCharacter(char value, std::size_t count) {
     window_.SetCursor(buffer_, target, false);
 }
 
-void Editor::DeleteCharacter(std::size_t count) {
+void Editor::DeleteCharacter(std::size_t count, std::optional<char> reg) {
     /*
     [count]x:
     - 删除当前行从光标开始最多 count 个字符, 不跨行;
@@ -756,8 +1710,9 @@ void Editor::DeleteCharacter(std::size_t count) {
     }
 
     //保存被删除文本,供以后 p/P 使用. 顺序就是原文本从左到右的顺序.
-    unnamed_register_.text = line.substr(pos.column_, deleted);
-    unnamed_register_.linewise = false;
+    RegisterEntry& target = RegisterFor(reg);
+    target.text = line.substr(pos.column_, deleted);
+    target.linewise = false;
 
     line.erase(pos.column_, deleted);
     buffer_.SetLine(pos.row_, std::move(line));
@@ -766,7 +1721,7 @@ void Editor::DeleteCharacter(std::size_t count) {
     window_.SetCursor(buffer_, {pos.row_, pos.column_}, false);
 }
 
-void Editor::DeleteCharacterBefore(std::size_t count) {
+void Editor::DeleteCharacterBefore(std::size_t count, std::optional<char> reg) {
     /*
     [count]X:
     - 删除光标左侧最多 count 个字符, 不跨行;
@@ -793,8 +1748,9 @@ void Editor::DeleteCharacterBefore(std::size_t count) {
     }
 
     const std::size_t start = pos.column_ - deleted;
-    unnamed_register_.text = line.substr(start, deleted);
-    unnamed_register_.linewise = false;
+    RegisterEntry& target = RegisterFor(reg);
+    target.text = line.substr(start, deleted);
+    target.linewise = false;
 
     line.erase(start, deleted);
     buffer_.SetLine(pos.row_, std::move(line));
@@ -868,9 +1824,11 @@ void Editor::ToggleCase(std::size_t count) {
 
 void Editor::ExecuteOperator(ActionKind kind, Motion motion,
                              std::size_t count, bool has_count,
+                             std::optional<char> reg,
                              std::optional<Position> forced_target) {
     const Position origin = window_.GetCursor();
     const std::size_t line_count = buffer_.GetLineCount();
+    RegisterEntry& target_register = RegisterFor(reg);
 
     // cw/cW: 光标在非空白字符上时, 等价于 ce/cE.
     if (kind == ActionKind::Change &&
@@ -909,6 +1867,7 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
         operator_search_motion_ = motion;
         operator_search_count_ = count;
         operator_search_has_count_ = has_count;
+        operator_search_register_ = reg;
         StartSearch(motion == Motion::SearchBackward);
         return;
     } else if (motion == Motion::SearchNext ||
@@ -991,12 +1950,19 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
         range.inclusive = false;
     }
 
+    // ===== 缩进 operator =====
+    if (kind == ActionKind::IndentLeft || kind == ActionKind::IndentRight) {
+        ApplyIndentRange(buffer_, window_, range,
+                         kind == ActionKind::IndentRight);
+        return;
+    }
+
     // ===== 行级范围 =====
     if (range.linewise) {
         const std::string text = ExtractRangeText(buffer_, range);
 
         if (kind == ActionKind::Delete) {
-            unnamed_register_ = {text, true};
+            target_register = {text, true};
             const Position next =
                 DeleteLineRange(buffer_, range.start.row_, range.end.row_);
             window_.SetCursor(buffer_, next, false);
@@ -1004,7 +1970,7 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
         }
 
         if (kind == ActionKind::Change) {
-            unnamed_register_ = {text, true};
+            target_register = {text, true};
             const Position next =
                 ChangeLineRange(buffer_, range.start.row_, range.end.row_);
             EnterInsert(next);
@@ -1012,7 +1978,7 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
         }
 
         // y: 范围起点就是光标最终位置.
-        unnamed_register_ = {text, true};
+        target_register = {text, true};
         window_.SetCursor(buffer_, range.start, false);
         return;
     }
@@ -1025,7 +1991,7 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
             return;
         }
         const std::string text = ExtractRangeText(buffer_, range);
-        unnamed_register_ = {text, false};
+        target_register = {text, false};
         DeleteCharRange(buffer_, range);
         window_.SetCursor(buffer_, range.start, false);
         return;
@@ -1034,7 +2000,7 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
     if (kind == ActionKind::Change) {
         if (!empty) {
             const std::string text = ExtractRangeText(buffer_, range);
-            unnamed_register_ = {text, false};
+            target_register = {text, false};
             DeleteCharRange(buffer_, range);
         }
         EnterInsert(empty ? origin : range.start);
@@ -1046,28 +2012,99 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
         return;
     }
     const std::string text = ExtractRangeText(buffer_, range);
-    unnamed_register_ = {text, false};
+    target_register = {text, false};
     window_.SetCursor(buffer_, range.start, false);
 }
 
-void Editor::ExecuteLineOperator(ActionKind kind, std::size_t count) {
+void Editor::ExecuteTextObjectOperator(ActionKind kind, char object,
+                                       bool inner, std::size_t count,
+                                       std::optional<char> reg) {
+    const Position origin = window_.GetCursor();
+    const std::optional<TextRange> found =
+        FindTextObjectRange(buffer_, origin, object, inner, count);
+    if (!found.has_value()) {
+        return;
+    }
+    TextRange range = *found;
+    RegisterEntry& target_register = RegisterFor(reg);
+
+    if (range.linewise) {
+        const std::string text = ExtractRangeText(buffer_, range);
+        if (kind == ActionKind::Delete) {
+            target_register = {text, true};
+            const Position next =
+                DeleteLineRange(buffer_, range.start.row_, range.end.row_);
+            window_.SetCursor(buffer_, next, false);
+            return;
+        }
+        if (kind == ActionKind::Change) {
+            target_register = {text, true};
+            const Position next =
+                ChangeLineRange(buffer_, range.start.row_, range.end.row_);
+            EnterInsert(next);
+            return;
+        }
+        target_register = {text, true};
+        window_.SetCursor(buffer_, range.start, false);
+        return;
+    }
+
+    const bool empty = RangeIsEmpty(buffer_, range);
+    if (kind == ActionKind::Delete) {
+        if (empty) {
+            return;
+        }
+        const std::string text = ExtractRangeText(buffer_, range);
+        target_register = {text, false};
+        DeleteCharRange(buffer_, range);
+        window_.SetCursor(buffer_, range.start, false);
+        return;
+    }
+    if (kind == ActionKind::Change) {
+        if (!empty) {
+            const std::string text = ExtractRangeText(buffer_, range);
+            target_register = {text, false};
+            DeleteCharRange(buffer_, range);
+        }
+        EnterInsert(empty ? origin : range.start);
+        return;
+    }
+    if (empty) {
+        return;
+    }
+    const std::string text = ExtractRangeText(buffer_, range);
+    target_register = {text, false};
+    window_.SetCursor(buffer_, range.start, false);
+}
+
+void Editor::ExecuteLineOperator(ActionKind kind, std::size_t count,
+                                 std::optional<char> reg) {
     const Position origin = window_.GetCursor();
     const std::size_t last =
         std::min(origin.row_ + count - 1, buffer_.GetLineCount() - 1);
+    RegisterEntry& target_register = RegisterFor(reg);
 
     TextRange range;
     range.start = origin;
     range.end = {last, 0};
     range.linewise = true;
 
-    const std::string text = ExtractRangeText(buffer_, range);
-
-    if (kind == ActionKind::YankLine) {
-        unnamed_register_ = {text, true};
+    // ===== 缩进 doubled operator =====
+    if (kind == ActionKind::IndentLeftLine ||
+        kind == ActionKind::IndentRightLine) {
+        ApplyIndentRange(buffer_, window_, range,
+                         kind == ActionKind::IndentRightLine);
         return;
     }
 
-    unnamed_register_ = {text, true};
+    const std::string text = ExtractRangeText(buffer_, range);
+
+    if (kind == ActionKind::YankLine) {
+        target_register = {text, true};
+        return;
+    }
+
+    target_register = {text, true};
 
     if (kind == ActionKind::DeleteLine) {
         const Position next = DeleteLineRange(buffer_, origin.row_, last);
@@ -1079,16 +2116,18 @@ void Editor::ExecuteLineOperator(ActionKind kind, std::size_t count) {
     EnterInsert(next);
 }
 
-void Editor::PutRegister(bool before, std::size_t count) {
-    if (!unnamed_register_.linewise && unnamed_register_.text.empty()) {
+void Editor::PutRegister(bool before, std::size_t count,
+                         std::optional<char> reg) {
+    const RegisterEntry& source = RegisterFor(reg);
+    if (!source.linewise && source.text.empty()) {
         return;
     }
 
     const Position pos = window_.GetCursor();
 
     // 行级粘贴: 逐行插入 register 保存的行.
-    if (unnamed_register_.linewise) {
-        const std::vector<std::string> base = SplitLines(unnamed_register_.text);
+    if (source.linewise) {
+        const std::vector<std::string> base = SplitLines(source.text);
         const std::size_t first_row = before ? pos.row_ : pos.row_ + 1;
         std::size_t inserted = 0;
 
@@ -1108,7 +2147,7 @@ void Editor::PutRegister(bool before, std::size_t count) {
     // 字符级粘贴: 先重复 count 次, 再按光标之前/之后插入.
     std::string text;
     for (std::size_t repeat = 0; repeat < count; ++repeat) {
-        text += unnamed_register_.text;
+        text += source.text;
     }
 
     const std::string& line = buffer_.GetLineAt(pos.row_);
@@ -1142,6 +2181,71 @@ void Editor::PutRegister(bool before, std::size_t count) {
     window_.SetCursor(buffer_, {last_row, last_column}, false);
 }
 
+Editor::RegisterEntry& Editor::RegisterFor(std::optional<char> name) {
+    if (name.has_value() && *name >= 'a' && *name <= 'z') {
+        return named_registers_[*name - 'a'];
+    }
+    return unnamed_register_;
+}
+
+const Editor::RegisterEntry& Editor::RegisterFor(
+    std::optional<char> name) const {
+    if (name.has_value() && *name >= 'a' && *name <= 'z') {
+        return named_registers_[*name - 'a'];
+    }
+    return unnamed_register_;
+}
+
+void Editor::StartMacro(char name) {
+    if (name < 'a' || name > 'z') {
+        return;
+    }
+    recording_ = true;
+    recording_register_ = name;
+    recording_keys_.clear();
+}
+
+void Editor::StopMacro() {
+    if (!recording_) {
+        return;
+    }
+    RegisterEntry& reg = RegisterFor(recording_register_);
+    reg.text = recording_keys_;
+    reg.linewise = false;
+    last_recorded_register_ = recording_register_;
+    recording_ = false;
+    recording_register_ = 0;
+    recording_keys_.clear();
+}
+
+void Editor::RecordMacroKey(KeyEvent key) {
+    AppendMacroKey(recording_keys_, key);
+}
+
+void Editor::ExecuteMacro(char name, std::size_t count) {
+    if (name < 'a' || name > 'z') {
+        return;
+    }
+    const RegisterEntry& reg = RegisterFor(name);
+    const std::vector<KeyEvent> keys = DecodeMacroKeys(reg.text);
+    if (keys.empty()) {
+        return;
+    }
+
+    //回放期间不再把回放出来的按键写进当前录制中的宏.
+    const bool previous = replaying_macro_;
+    replaying_macro_ = true;
+    for (std::size_t repeat = 0; repeat < count && running_; ++repeat) {
+        for (const KeyEvent& key : keys) {
+            if (!running_) {
+                break;
+            }
+            ProcessKey(key);
+        }
+    }
+    replaying_macro_ = previous;
+}
+
 // ===================== 搜索 / ? n N =====================
 
 void Editor::StartSearch(bool backward) {
@@ -1157,6 +2261,7 @@ void Editor::HandleSearch(KeyEvent key) {
         command_.clear();
         //如果是 d/c/y 后接 / 或 ?, Esc 要取消整条 operator.
         operator_search_pending_ = false;
+        operator_search_register_.reset();
         return;
     }
     if (key.code_ == KeyCode::Enter) {
@@ -1183,6 +2288,7 @@ void Editor::ExecuteSearch() {
         if (last_search_.empty()) {
             //空串且没有历史搜索: 失败. 若在 operator 中, 取消 operator.
             operator_search_pending_ = false;
+            operator_search_register_.reset();
             return;
         }
         last_search_backward_ = backward;
@@ -1194,14 +2300,16 @@ void Editor::ExecuteSearch() {
         const Motion motion = operator_search_motion_;
         const std::size_t count = operator_search_count_;
         const bool has_count = operator_search_has_count_;
+        const std::optional<char> reg = operator_search_register_;
         operator_search_pending_ = false;
+        operator_search_register_.reset();
 
         const std::optional<Position> found =
             FindSearchTarget(last_search_, backward, count);
         if (!found.has_value()) {
             return;
         }
-        ExecuteOperator(kind, motion, count, has_count, found);
+        ExecuteOperator(kind, motion, count, has_count, reg, found);
         return;
     }
 
@@ -1345,6 +2453,22 @@ void Editor::ExecuteCommandLine() {
 
     if (name.empty()) {
         message_ = "E492: Not an editor command";
+        return;
+    }
+
+    // ---------- :set nu/nonu/rnu/nornu ----------
+    if (name == "set") {
+        if (argument == "nu" || argument == "number") {
+            number_ = true;
+        } else if (argument == "nonu" || argument == "nonumber") {
+            number_ = false;
+        } else if (argument == "rnu" ||
+                   argument == "relativenumber") {
+            relativenumber_ = true;
+        } else if (argument == "nornu" ||
+                   argument == "norelativenumber") {
+            relativenumber_ = false;
+        }
         return;
     }
 
