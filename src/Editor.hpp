@@ -14,6 +14,7 @@ Advanced 第一批补充:
 #define MINIVIM_EDITOR_HPP
 
 #include <filesystem>
+#include <optional>
 #include <string>
 
 #include "Buffer.hpp"
@@ -64,6 +65,10 @@ private:
     void ExecuteSearch();
     //从当前光标开始按方向查找第 count 个匹配.
     void PerformSearch(const std::string& query, bool backward, std::size_t count);
+    //只计算目标位置, 不移动光标. 没有匹配时返回空.
+    std::optional<Position> FindSearchTarget(const std::string& query,
+                                             bool backward,
+                                             std::size_t count) const;
     // n/N: 重复上一次搜索; reverse 表示反转上次方向.
     void RepeatSearch(bool reverse, std::size_t count);
 
@@ -87,7 +92,8 @@ private:
     //kind 是 Delete(删除)/Change(修改)/Yank(复制).
     //motion 和 count 决定操作范围.
     void ExecuteOperator(ActionKind kind, Motion motion,
-                         std::size_t count, bool has_count);
+                         std::size_t count, bool has_count,
+                         std::optional<Position> forced_target = std::nullopt);
     //dd / cc / yy: 连续两次 operator, 范围是整行.
     void ExecuteLineOperator(ActionKind kind, std::size_t count);
     //p/P: 把 unnamed register 粘贴到当前行之后/之前.
@@ -121,6 +127,13 @@ private:
     bool search_backward_{false};      //本次搜索输入的方向: false=向前, true=向后
     std::string last_search_;          //上一次提交的搜索串
     bool last_search_backward_{false}; //上一次搜索的方向
+
+    //搜索作为 d/c/y 的 motion 时, 等待搜索输入完成后执行 operator.
+    bool operator_search_pending_{false};
+    ActionKind operator_search_kind_{ActionKind::None};
+    Motion operator_search_motion_{Motion::SearchForward};
+    std::size_t operator_search_count_{1};
+    bool operator_search_has_count_{false};
 
     //未命名寄存器. d/c/y/x/X 写入, p/P 读取.
     RegisterEntry unnamed_register_;

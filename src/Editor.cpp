@@ -385,10 +385,14 @@ void Editor::Execute(const EditorAction& action) {
 
     // ===== 搜索 =====
     case ActionKind::EnterSearchForward:
+        //普通搜索, 不是 d/c/y 的 motion.
+        operator_search_pending_ = false;
         StartSearch(false);
         return;
 
     case ActionKind::EnterSearchBackward:
+        //普通搜索, 不是 d/c/y 的 motion.
+        operator_search_pending_ = false;
         StartSearch(true);
         return;
 
@@ -772,7 +776,8 @@ void Editor::ToggleCase(std::size_t count) {
 }
 
 void Editor::ExecuteOperator(ActionKind kind, Motion motion,
-                             std::size_t count, bool has_count) {
+                             std::size_t count, bool has_count,
+                             std::optional<Position> forced_target) {
     const Position origin = window_.GetCursor();
     const std::size_t line_count = buffer_.GetLineCount();
 
@@ -801,7 +806,35 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
     // 计算 motion 的目标位置. 标准移动直接借用一个 Window 副本模拟,
     // 真正光标先不动; 只有范围确定后才更新文本和光标.
     Position target;
-    if (motion == Motion::Percent) {
+    if (forced_target.has_value()) {
+        //搜索输入完成后, 目标位置已经由 ExecuteSearch 算好.
+        target = *forced_target;
+    } else if (motion == Motion::SearchForward ||
+               motion == Motion::SearchBackward) {
+        //d/c/y 后接 / 或 ?: 先进入搜索输入模式.
+        //搜索串提交后, ExecuteSearch 会再次调用 ExecuteOperator 并传入目标位置.
+        operator_search_pending_ = true;
+        operator_search_kind_ = kind;
+        operator_search_motion_ = motion;
+        operator_search_count_ = count;
+        operator_search_has_count_ = has_count;
+        StartSearch(motion == Motion::SearchBackward);
+        return;
+    } else if (motion == Motion::SearchNext ||
+               motion == Motion::SearchPrevious) {
+        if (last_search_.empty()) {
+            return;
+        }
+        const bool backward =
+            motion == Motion::SearchPrevious ? !last_search_backward_
+                                             : last_search_backward_;
+        const std::optional<Position> found =
+            FindSearchTarget(last_search_, backward, count);
+        if (!found.has_value()) {
+            return;
+        }
+        target = *found;
+    } else if (motion == Motion::Percent) {
         // % 可能失败(没有括号、括号没配对、count 不在 1..100).
         // 先在 Window 副本上算目标, 失败就取消整条 d/c/y 命令.
         Window moved = window_;
@@ -1031,6 +1064,8 @@ void Editor::HandleSearch(KeyEvent key) {
     if (key.code_ == KeyCode::Escape) {
         mode_ = Mode::Normal;
         command_.clear();
+        //如果是 d/c/y 后接 / 或 ?, Esc 要取消整条 operator.
+        operator_search_pending_ = false;
         return;
     }
     if (key.code_ == KeyCode::Enter) {
@@ -1055,18 +1090,38 @@ void Editor::ExecuteSearch() {
         last_search_backward_ = backward;
     } else {
         if (last_search_.empty()) {
+            //空串且没有历史搜索: 失败. 若在 operator 中, 取消 operator.
+            operator_search_pending_ = false;
             return;
         }
         last_search_backward_ = backward;
     }
 
+    if (operator_search_pending_) {
+        //d/c/y + /? : 搜索目标确定后, 用 forced_target 执行原来的 operator.
+        const ActionKind kind = operator_search_kind_;
+        const Motion motion = operator_search_motion_;
+        const std::size_t count = operator_search_count_;
+        const bool has_count = operator_search_has_count_;
+        operator_search_pending_ = false;
+
+        const std::optional<Position> found =
+            FindSearchTarget(last_search_, backward, count);
+        if (!found.has_value()) {
+            return;
+        }
+        ExecuteOperator(kind, motion, count, has_count, found);
+        return;
+    }
+
     PerformSearch(last_search_, backward, 1);
 }
 
-void Editor::PerformSearch(const std::string& query, bool backward,
-                           std::size_t count) {
+std::optional<Position> Editor::FindSearchTarget(const std::string& query,
+                                                 bool backward,
+                                                 std::size_t count) const {
     if (query.empty()) {
-        return;
+        return std::nullopt;
     }
 
     // 收集所有行的所有字面匹配起点, 允许重叠.
@@ -1081,28 +1136,35 @@ void Editor::PerformSearch(const std::string& query, bool backward,
     }
 
     if (matches.empty()) {
-        return;
+        return std::nullopt;
     }
 
     const std::size_t match_count = matches.size();
     const std::size_t offset = (count - 1) % match_count;
-    Position target;
 
     if (!backward) {
         auto it = std::upper_bound(matches.begin(), matches.end(),
                                    window_.GetCursor());
         const std::size_t index =
             static_cast<std::size_t>(it - matches.begin());
-        target = matches[(index + offset) % match_count];
-    } else {
-        auto it = std::lower_bound(matches.begin(), matches.end(),
-                                   window_.GetCursor());
-        const std::size_t index =
-            static_cast<std::size_t>(it - matches.begin());
-        target = matches[(index + match_count - 1 - offset) % match_count];
+        return matches[(index + offset) % match_count];
     }
 
-    window_.SetCursor(buffer_, target, false);
+    auto it = std::lower_bound(matches.begin(), matches.end(),
+                               window_.GetCursor());
+    const std::size_t index =
+        static_cast<std::size_t>(it - matches.begin());
+    return matches[(index + match_count - 1 - offset) % match_count];
+}
+
+void Editor::PerformSearch(const std::string& query, bool backward,
+                           std::size_t count) {
+    const std::optional<Position> target =
+        FindSearchTarget(query, backward, count);
+    if (!target.has_value()) {
+        return;
+    }
+    window_.SetCursor(buffer_, *target, false);
 }
 
 void Editor::RepeatSearch(bool reverse, std::size_t count) {

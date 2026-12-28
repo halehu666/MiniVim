@@ -72,6 +72,10 @@ enum class Motion {
     BigWordBackward,    // B
     BigWordEndBackward, // gE
     Percent,            // %: 括号匹配, 或 [count]% 按百分比跳行
+    SearchForward,      // operator 后的 /: 输入搜索串后作为 motion
+    SearchBackward,     // operator 后的 ?: 输入搜索串后作为 motion
+    SearchNext,         // operator 后的 n
+    SearchPrevious      // operator 后的 N
 };
 
 } // namespace sjtu

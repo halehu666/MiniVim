@@ -135,6 +135,11 @@ EditorAction NormalModeParser::FeedOperator(KeyEvent key) {
     case 'W': return EmitOperatorMotion(Motion::BigWordForward);
     case 'E': return EmitOperatorMotion(Motion::BigWordEnd);
     case 'B': return EmitOperatorMotion(Motion::BigWordBackward);
+    // 搜索也可以作为 operator 的 motion.
+    case '/': return EmitOperatorMotion(Motion::SearchForward);
+    case '?': return EmitOperatorMotion(Motion::SearchBackward);
+    case 'n': return EmitOperatorMotion(Motion::SearchNext);
+    case 'N': return EmitOperatorMotion(Motion::SearchPrevious);
     default:
         Cancel();
         return {};
