@@ -219,6 +219,8 @@ private:
     Position visual_anchor_{};
     std::size_t visual_count_{0};
     bool visual_g_pending_{false};
+    bool visual_want_eol_{false};
+    std::size_t visual_want_{0};
     bool visual_has_last_{false};
     bool visual_last_linewise_{false};
     std::size_t visual_last_size_{1};

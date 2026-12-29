@@ -70,6 +70,8 @@ struct TextRange {
     Position end;
     bool linewise{false};
     bool inclusive{false};
+    //只有 Visual 选中的行尾新行单元才允许把 newline 算进范围.
+    bool end_newline_allowed{false};
 };
 
 //字符级范围右端点的"后一个位置"(用于 substr 和删除).
@@ -82,6 +84,20 @@ std::size_t RangeEndColumn(const Buffer& buffer, const TextRange& range) {
     return std::min(column, line.size());
 }
 
+//Visual 模式下光标允许停在“行尾之后的新行单元”(column == line.size()).
+//只有该行后面真的还有下一行时，这个单元才代表一个真实的换行符。
+bool RangeIncludesEndNewline(const Buffer& buffer, const TextRange& range) {
+    if (range.linewise || !range.inclusive ||
+        !range.end_newline_allowed) {
+        return false;
+    }
+    if (range.end.row_ + 1 >= buffer.GetLineCount()) {
+        return false;
+    }
+    const std::string& line = buffer.GetLineAt(range.end.row_);
+    return range.end.column_ >= line.size();
+}
+
 //字符级范围是否为空. 空范围执行 d/y 无效果, 执行 c 会直接进入 Insert.
 bool RangeIsEmpty(const Buffer& buffer, const TextRange& range) {
     if (range.linewise) {
@@ -91,10 +107,17 @@ bool RangeIsEmpty(const Buffer& buffer, const TextRange& range) {
         return false;
     }
     const std::string& line = buffer.GetLineAt(range.start.row_);
+    const bool end_newline = RangeIncludesEndNewline(buffer, range);
     if (line.empty()) {
-        return true;
+        return !end_newline;
     }
-    return range.start.column_ >= RangeEndColumn(buffer, range);
+    if (range.start.column_ >= line.size()) {
+        return !end_newline;
+    }
+    if (!range.inclusive) {
+        return range.start.column_ >= RangeEndColumn(buffer, range);
+    }
+    return range.start.column_ > range.end.column_;
 }
 
 //提取范围的文本. 行级范围用 '\n' 分隔各行; 字符级范围保留跨行时的换行.
@@ -114,21 +137,34 @@ std::string ExtractRangeText(const Buffer& buffer, const TextRange& range) {
         return {};
     }
 
-    const std::size_t end_column = RangeEndColumn(buffer, range);
-    const std::string& start_line = buffer.GetLineAt(range.start.row_);
-
-    if (range.start.row_ == range.end.row_) {
-        return start_line.substr(range.start.column_,
-                                 end_column - range.start.column_);
+    const bool end_newline = RangeIncludesEndNewline(buffer, range);
+    std::string text;
+    for (std::size_t row = range.start.row_; row <= range.end.row_; ++row) {
+        const std::string& line = buffer.GetLineAt(row);
+        const std::size_t from =
+            row == range.start.row_
+                ? std::min(range.start.column_, line.size())
+                : 0;
+        std::size_t to;
+        bool newline_after = false;
+        if (row == range.end.row_) {
+            if (end_newline) {
+                to = line.size();
+                newline_after = true;
+            } else {
+                to = RangeEndColumn(buffer, range);
+            }
+        } else {
+            to = line.size();
+            newline_after = true;
+        }
+        if (from < to) {
+            text += line.substr(from, to - from);
+        }
+        if (newline_after) {
+            text.push_back('\n');
+        }
     }
-
-    std::string text = start_line.substr(range.start.column_);
-    for (std::size_t row = range.start.row_ + 1; row < range.end.row_; ++row) {
-        text.push_back('\n');
-        text += buffer.GetLineAt(row);
-    }
-    text.push_back('\n');
-    text += buffer.GetLineAt(range.end.row_).substr(0, end_column);
     return text;
 }
 
@@ -138,19 +174,33 @@ void DeleteCharRange(Buffer& buffer, const TextRange& range) {
         return;
     }
 
-    const std::size_t end_column = RangeEndColumn(buffer, range);
+    const bool end_newline = RangeIncludesEndNewline(buffer, range);
     const std::size_t start_row = range.start.row_;
-    const std::size_t end_row = range.end.row_;
+    std::size_t end_row = range.end.row_;
+    std::size_t end_column = 0;
+    if (end_newline) {
+        end_row = range.end.row_ + 1;
+        end_column = 0;
+    } else {
+        end_column = RangeEndColumn(buffer, range);
+    }
 
     if (start_row == end_row) {
         std::string line = buffer.GetLineAt(start_row);
-        line = line.substr(0, range.start.column_) + line.substr(end_column);
+        const std::size_t from =
+            std::min(range.start.column_, line.size());
+        const std::size_t to = std::min(end_column, line.size());
+        line = line.substr(0, from) + line.substr(to);
         buffer.SetLine(start_row, std::move(line));
         return;
     }
 
-    std::string merged = buffer.GetLineAt(start_row).substr(0, range.start.column_) +
-                         buffer.GetLineAt(end_row).substr(end_column);
+    const std::string& start_line = buffer.GetLineAt(start_row);
+    const std::string& end_line = buffer.GetLineAt(end_row);
+    std::string merged =
+        start_line.substr(0, std::min(range.start.column_,
+                                      start_line.size())) +
+        end_line.substr(std::min(end_column, end_line.size()));
     buffer.SetLine(start_row, std::move(merged));
 
     for (std::size_t row = end_row + 1; row > start_row + 1; --row) {
@@ -321,6 +371,50 @@ std::optional<TextRange> FindTextObjectRange(const Buffer& buffer,
         };
 
         const std::size_t column = origin.column_;
+
+        if (count > 1) {
+            //count 个 inner/outer word: 连续扩展 count 个同类/异类字符块.
+            std::size_t start = column;
+            std::size_t end = column;
+            const int cls = word_class(line[column]);
+            while (start > 0 && word_class(line[start - 1]) == cls) {
+                --start;
+            }
+            while (end + 1 < line.size() &&
+                   word_class(line[end + 1]) == cls) {
+                ++end;
+            }
+            std::size_t runs = 1;
+            while (runs < count && end + 1 < line.size()) {
+                const int next_cls = word_class(line[end + 1]);
+                ++end;
+                while (end + 1 < line.size() &&
+                       word_class(line[end + 1]) == next_cls) {
+                    ++end;
+                }
+                ++runs;
+            }
+            if (!inner) {
+                if (end + 1 < line.size() &&
+                    word_class(line[end + 1]) == 1) {
+                    while (end + 1 < line.size() &&
+                           word_class(line[end + 1]) == 1) {
+                        ++end;
+                    }
+                } else {
+                    while (start > 0 &&
+                           word_class(line[start - 1]) == 1) {
+                        --start;
+                    }
+                }
+            }
+            TextRange range;
+            range.start = {origin.row_, start};
+            range.end = {origin.row_, end};
+            range.inclusive = true;
+            return range;
+        }
+
         const int current_class = word_class(line[column]);
         std::size_t start = column;
         std::size_t end = column;
@@ -439,52 +533,77 @@ std::optional<TextRange> FindTextObjectRange(const Buffer& buffer,
     }
 
     if (open != 0) {
-        std::size_t left = origin.column_;
-        if (left < line.size() && line[left] == close && left > 0) {
-            --left;
-        }
-        std::size_t open_pos = std::string::npos;
-        int depth = 0;
-        for (std::size_t i = left + 1; i-- > 0;) {
-            if (line[i] == close) {
-                ++depth;
-            } else if (line[i] == open) {
-                if (depth == 0) {
-                    open_pos = i;
-                    break;
+        struct BracketPair {
+            Position open;
+            Position close;
+        };
+        std::vector<BracketPair> stack;
+        std::vector<BracketPair> pairs;
+        for (std::size_t row = 0; row < buffer.GetLineCount(); ++row) {
+            const std::string& current = buffer.GetLineAt(row);
+            for (std::size_t column = 0; column < current.size(); ++column) {
+                if (current[column] == open) {
+                    stack.push_back({{row, column}, {0, 0}});
+                } else if (current[column] == close && !stack.empty()) {
+                    BracketPair pair = stack.back();
+                    stack.pop_back();
+                    pair.close = {row, column};
+                    pairs.push_back(pair);
                 }
-                --depth;
             }
         }
-        if (open_pos == std::string::npos) {
+
+        auto less_equal_pos = [](const Position& a, const Position& b) {
+            return a.row_ < b.row_ ||
+                   (a.row_ == b.row_ && a.column_ <= b.column_);
+        };
+
+        std::vector<BracketPair> enclosing;
+        for (const BracketPair& pair : pairs) {
+            if (less_equal_pos(pair.open, origin) &&
+                less_equal_pos(origin, pair.close)) {
+                enclosing.push_back(pair);
+            }
+        }
+        if (enclosing.empty()) {
             return std::nullopt;
         }
 
-        std::size_t close_pos = std::string::npos;
-        depth = 0;
-        for (std::size_t i = open_pos + 1; i < line.size(); ++i) {
-            if (line[i] == open) {
-                ++depth;
-            } else if (line[i] == close) {
-                if (depth == 0) {
-                    close_pos = i;
-                    break;
-                }
-                --depth;
+        //从最内层向外排列; count 就是向外取第 count 层.
+        std::sort(enclosing.begin(), enclosing.end(),
+                  [](const BracketPair& a, const BracketPair& b) {
+                      if (a.open.row_ != b.open.row_) {
+                          return a.open.row_ > b.open.row_;
+                      }
+                      return a.open.column_ > b.open.column_;
+                  });
+        std::size_t index = count > 0 ? count - 1 : 0;
+        if (index >= enclosing.size()) {
+            index = enclosing.size() - 1;
+        }
+        const BracketPair& chosen = enclosing[index];
+
+        TextRange range;
+        range.inclusive = true;
+        if (!inner) {
+            range.start = chosen.open;
+            range.end = chosen.close;
+        } else if (chosen.open.row_ == chosen.close.row_) {
+            if (chosen.open.column_ + 1 >= chosen.close.column_) {
+                return std::nullopt;
+            }
+            range.start = {chosen.open.row_, chosen.open.column_ + 1};
+            range.end = {chosen.close.row_, chosen.close.column_ - 1};
+        } else {
+            range.start = {chosen.open.row_, chosen.open.column_ + 1};
+            if (chosen.close.column_ == 0) {
+                const std::size_t previous = chosen.close.row_ - 1;
+                range.end = {previous, buffer.GetLineAt(previous).size()};
+                range.end_newline_allowed = true;
+            } else {
+                range.end = {chosen.close.row_, chosen.close.column_ - 1};
             }
         }
-        if (close_pos == std::string::npos) {
-            return std::nullopt;
-        }
-        std::size_t start = inner ? open_pos + 1 : open_pos;
-        std::size_t end = inner ? close_pos - 1 : close_pos;
-        if (inner && open_pos + 1 >= close_pos) {
-            return std::nullopt;
-        }
-        TextRange range;
-        range.start = {origin.row_, start};
-        range.end = {origin.row_, end};
-        range.inclusive = true;
         return range;
     }
 
@@ -1334,11 +1453,26 @@ void Editor::EnterVisual(bool linewise, std::size_t count, bool has_count) {
     visual_count_ = 0;
     visual_g_pending_ = false;
 
+    const std::string& start_line = buffer_.GetLineAt(cursor.row_);
+    const std::size_t start_want =
+        BufferColumnToRenderColumn(
+            start_line, std::min(cursor.column_, start_line.size()));
+    visual_want_ = start_want;
+    visual_want_eol_ = false;
+
     //用正常 motion 扩展选区, 这样 count 和 curswant 的行为一致.
     if (total > 1) {
-        window_.ApplyMotion(buffer_,
-                            use_linewise ? Motion::Down : Motion::Right,
-                            total - 1, true);
+        if (use_linewise) {
+            window_.ApplyMotion(buffer_, Motion::Down, total - 1, true);
+            visual_want_ = start_want;
+        } else {
+            window_.ApplyMotion(buffer_, Motion::Right, total - 1, true);
+            const Position pos = window_.GetCursor();
+            const std::string& line = buffer_.GetLineAt(pos.row_);
+            visual_want_ =
+                BufferColumnToRenderColumn(line,
+                                           std::min(pos.column_, line.size()));
+        }
     }
     mode_ = Mode::Visual;
     message_.clear();
@@ -1350,19 +1484,47 @@ void Editor::EnterVisualExact(bool linewise, std::size_t size) {
     visual_anchor_ = cursor;
     visual_count_ = 0;
     visual_g_pending_ = false;
+
+    const std::string& start_line = buffer_.GetLineAt(cursor.row_);
+    const std::size_t start_want =
+        BufferColumnToRenderColumn(
+            start_line, std::min(cursor.column_, start_line.size()));
+    visual_want_ = start_want;
+    visual_want_eol_ = false;
+
     if (size > 1) {
-        window_.ApplyMotion(buffer_,
-                            linewise ? Motion::Down : Motion::Right,
-                            size - 1, true);
+        if (linewise) {
+            window_.ApplyMotion(buffer_, Motion::Down, size - 1, true);
+            visual_want_ = start_want;
+        } else {
+            window_.ApplyMotion(buffer_, Motion::Right, size - 1, true);
+            const Position pos = window_.GetCursor();
+            const std::string& line = buffer_.GetLineAt(pos.row_);
+            visual_want_ =
+                BufferColumnToRenderColumn(line,
+                                           std::min(pos.column_, line.size()));
+        }
     }
     mode_ = Mode::Visual;
     message_.clear();
 }
 
 void Editor::LeaveVisual() {
+    Position pos = window_.GetCursor();
+    const std::string& line = buffer_.GetLineAt(pos.row_);
+    if (line.empty()) {
+        if (pos.column_ != 0) {
+            pos.column_ = 0;
+            window_.SetCursor(buffer_, pos, false);
+        }
+    } else if (pos.column_ >= line.size()) {
+        pos.column_ = line.size() - 1;
+        window_.SetCursor(buffer_, pos, false);
+    }
     mode_ = Mode::Normal;
     visual_count_ = 0;
     visual_g_pending_ = false;
+    visual_want_eol_ = false;
 }
 
 void Editor::UpdateVisualLast() {
@@ -1376,26 +1538,14 @@ void Editor::UpdateVisualLast() {
     std::size_t size = 1;
     if (visual_linewise_) {
         size = end.row_ - start.row_ + 1;
-    } else if (start.row_ == end.row_) {
-        size = end.column_ - start.column_ + 1;
     } else {
-        //跨行字符选区: 计算实际选中的字符数, 行与行之间算一个换行.
-        size = 0;
-        for (std::size_t row = start.row_; row <= end.row_; ++row) {
-            const std::string& line = buffer_.GetLineAt(row);
-            const std::size_t from =
-                row == start.row_ ? start.column_ : 0;
-            const std::size_t to =
-                row == end.row_
-                    ? end.column_
-                    : (line.empty() ? 0 : line.size() - 1);
-            if (!line.empty() && from <= to && from < line.size()) {
-                size += to - from + 1;
-            }
-            if (row < end.row_) {
-                ++size;
-            }
-        }
+        TextRange range;
+        range.start = start;
+        range.end = end;
+        range.linewise = false;
+        range.inclusive = true;
+        range.end_newline_allowed = true;
+        size = ExtractRangeText(buffer_, range).size();
     }
 
     visual_has_last_ = true;
@@ -1431,6 +1581,7 @@ void Editor::ApplyVisualOperator(char op) {
         range.end = end;
         range.linewise = false;
         range.inclusive = true;
+        range.end_newline_allowed = true;
     }
 
     if (op == '~') {
@@ -1553,12 +1704,22 @@ void Editor::HandleVisual(KeyEvent key) {
 
     const char value = key.value_;
 
+    auto sync_visual_want = [&]() {
+        const Position pos = window_.GetCursor();
+        const std::string& line = buffer_.GetLineAt(pos.row_);
+        visual_want_ =
+            BufferColumnToRenderColumn(line,
+                                       std::min(pos.column_, line.size()));
+        visual_want_eol_ = false;
+    };
+
     if (visual_g_pending_) {
         visual_g_pending_ = false;
         if (value == 'g') {
             const std::size_t count = visual_count_ == 0 ? 1 : visual_count_;
             window_.ApplyMotion(buffer_, Motion::FileStart, count,
                                 visual_count_ != 0);
+            sync_visual_want();
             visual_count_ = 0;
             return;
         }
@@ -1566,6 +1727,7 @@ void Editor::HandleVisual(KeyEvent key) {
             const std::size_t count = visual_count_ == 0 ? 1 : visual_count_;
             window_.ApplyMotion(buffer_, Motion::WordEndBackward, count,
                                 visual_count_ != 0);
+            sync_visual_want();
             visual_count_ = 0;
             return;
         }
@@ -1573,6 +1735,7 @@ void Editor::HandleVisual(KeyEvent key) {
             const std::size_t count = visual_count_ == 0 ? 1 : visual_count_;
             window_.ApplyMotion(buffer_, Motion::BigWordEndBackward, count,
                                 visual_count_ != 0);
+            sync_visual_want();
             visual_count_ = 0;
             return;
         }
@@ -1613,6 +1776,7 @@ void Editor::HandleVisual(KeyEvent key) {
     if (value == '0') {
         if (visual_count_ == 0) {
             window_.ApplyMotion(buffer_, Motion::LineStart, 1, false);
+            sync_visual_want();
         } else {
             visual_count_ *= 10;
         }
@@ -1620,6 +1784,87 @@ void Editor::HandleVisual(KeyEvent key) {
     }
     if (value == 'g') {
         visual_g_pending_ = true;
+        return;
+    }
+
+    const std::size_t step = visual_count_ == 0 ? 1 : visual_count_;
+
+    if (value == '$') {
+        const Position pos = window_.GetCursor();
+        const std::size_t max_row = buffer_.GetLineCount() - 1;
+        std::size_t target_row = pos.row_;
+        if (step - 1 > max_row - pos.row_) {
+            target_row = max_row;
+        } else {
+            target_row = pos.row_ + step - 1;
+        }
+        const std::string& line = buffer_.GetLineAt(target_row);
+        window_.SetCursor(buffer_, {target_row, line.size()}, true);
+        visual_want_ = BufferColumnToRenderColumn(line, line.size());
+        visual_want_eol_ = true;
+        visual_count_ = 0;
+        return;
+    }
+
+    if (value == 'h' || value == 'l') {
+        Position pos = window_.GetCursor();
+        const std::string& line = buffer_.GetLineAt(pos.row_);
+        bool moved = false;
+        if (value == 'h') {
+            for (std::size_t i = 0; i < step && pos.column_ > 0; ++i) {
+                --pos.column_;
+                moved = true;
+            }
+            if (moved) {
+                window_.SetCursor(buffer_, pos, false);
+                visual_want_ =
+                    BufferColumnToRenderColumn(line, pos.column_);
+                visual_want_eol_ = false;
+            }
+        } else {
+            for (std::size_t i = 0; i < step && pos.column_ < line.size(); ++i) {
+                ++pos.column_;
+                moved = true;
+            }
+            if (moved) {
+                const bool at_newline = pos.column_ == line.size();
+                window_.SetCursor(buffer_, pos, at_newline);
+                visual_want_ =
+                    BufferColumnToRenderColumn(
+                        line, std::min(pos.column_, line.size()));
+                visual_want_eol_ = at_newline && !line.empty();
+            }
+        }
+        visual_count_ = 0;
+        return;
+    }
+
+    if (value == 'j' || value == 'k') {
+        const Position pos = window_.GetCursor();
+        const std::size_t max_row = buffer_.GetLineCount() - 1;
+        std::size_t target_row = pos.row_;
+        if (value == 'j') {
+            target_row = step > max_row - pos.row_ ? max_row : pos.row_ + step;
+        } else {
+            target_row = step > pos.row_ ? 0 : pos.row_ - step;
+        }
+        if (target_row != pos.row_) {
+            const std::string& target_line = buffer_.GetLineAt(target_row);
+            std::size_t target_col;
+            if (visual_want_eol_) {
+                target_col = target_line.size();
+            } else {
+                target_col =
+                    RenderColumnToBufferColumn(target_line, visual_want_);
+                if (target_col >= target_line.size()) {
+                    target_col =
+                        target_line.empty() ? 0 : target_line.size() - 1;
+                }
+            }
+            window_.SetCursor(buffer_, {target_row, target_col},
+                              target_col >= target_line.size());
+        }
+        visual_count_ = 0;
         return;
     }
 
@@ -1649,6 +1894,7 @@ void Editor::HandleVisual(KeyEvent key) {
 
     const std::size_t count = visual_count_ == 0 ? 1 : visual_count_;
     window_.ApplyMotion(buffer_, motion, count, visual_count_ != 0);
+    sync_visual_want();
     visual_count_ = 0;
 }
 

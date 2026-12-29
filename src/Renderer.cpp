@@ -92,6 +92,13 @@ std::string VisualContent(std::string_view line, std::size_t left,
         }
     }
 
+    const bool newline_selected =
+        has_selection && sel_start <= line.size() && line.size() <= sel_end;
+    if (newline_selected) {
+        expanded.push_back(' ');
+        selected.push_back(1);
+    }
+
     const std::size_t begin = std::min(left, expanded.size());
     const std::size_t finish =
         std::min(left + max_width, expanded.size());
@@ -259,7 +266,14 @@ std::string Renderer::Render(const Buffer& buffer, const Window& window, const R
         if(cursor.row_ >= viewport.top_)
         cursor_row = cursor.row_ - viewport.top_ + 1;
         else cursor_row = 1;
-        int tmp = BufferColumnToRenderColumn(s,std::min(cursor.column_,s.size()));
+        std::size_t buffer_column = std::min(cursor.column_, s.size());
+        std::size_t render_column =
+            BufferColumnToRenderColumn(s, buffer_column);
+        if (buffer_column < s.size() && s[buffer_column] == '\t') {
+            //Tab 字符占据多列时, 光标显示在 Tab 的最后一列.
+            render_column = NextScreenColumn(render_column, '\t') - 1;
+        }
+        int tmp = static_cast<int>(render_column);
         if(tmp >= viewport.left_)
         cursor_column = number_gutter + (tmp - viewport.left_) + 1;
         else cursor_column = number_gutter + 1;
