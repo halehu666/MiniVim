@@ -39,7 +39,6 @@ bool FileHasTrailingNewline(const std::filesystem::path& path) {
 
 Buffer::Buffer(const std::filesystem::path& path) {
     path_ = path;
-    modified_ = false;
 
     if (!path_.empty()) {
         std::ifstream input(path_);
@@ -67,7 +66,6 @@ Buffer::Buffer(std::vector<std::string> lines, std::filesystem::path path) {
         lines_.push_back("");
     }
 
-    modified_ = false;
     //这个构造函数通常用于测试或由外部提供内容; 若 path 指向已有文件,
     //仍按磁盘上的末尾换行状态记录,便于后续保存.
     had_trailing_newline_ =
@@ -82,12 +80,12 @@ std::vector<std::string> Buffer::SnapshotLines() const {
     return lines_;
 }
 
-void Buffer::RestoreLines(const std::vector<std::string>& lines) {
-    lines_ = lines;
+void Buffer::RestoreLines(std::vector<std::string> lines, std::size_t revision) {
+    lines_ = std::move(lines);
+    revision_ = revision;
     if (lines_.empty()) {
         lines_.push_back("");
     }
-    modified_ = true;
 }
 
 const std::string& Buffer::GetLineAt(std::size_t row) const {
@@ -104,7 +102,7 @@ std::string Buffer::GetDisplayName() const {
 }
 
 bool Buffer::IsModified() const {
-    return modified_;
+    return revision_ != saved_revision_;
 }
 
 bool Buffer::HasFileName() const {
@@ -125,7 +123,7 @@ void Buffer::InsertCharacter(std::size_t row, std::size_t column, char value) {
     }
 
     lines_[row].insert(column, 1, value);
-    modified_ = true;
+    MarkEdited();
 }
 
 void Buffer::EraseCharacter(std::size_t row, std::size_t column) {
@@ -137,7 +135,7 @@ void Buffer::EraseCharacter(std::size_t row, std::size_t column) {
     }
 
     lines_[row].erase(column, 1);
-    modified_ = true;
+    MarkEdited();
 }
 
 void Buffer::SplitLine(std::size_t row, std::size_t column) {
@@ -162,7 +160,7 @@ void Buffer::SplitLine(std::size_t row, std::size_t column) {
     lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(row + 1),
                   std::move(suffix));
 
-    modified_ = true;
+    MarkEdited();
 }
 
 void Buffer::JoinLine(std::size_t row) {
@@ -186,7 +184,7 @@ void Buffer::JoinLine(std::size_t row) {
     lines_[row] += lines_[row + 1];
     lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(row + 1));
 
-    modified_ = true;
+    MarkEdited();
 }
 
 void Buffer::Save() {
@@ -199,7 +197,7 @@ void Buffer::Save() {
     WriteTo(path_, trailing_newline);
 
     //只有成功写入后才清除修改标志.
-    modified_ = false;
+    saved_revision_ = revision_;
     had_trailing_newline_ = trailing_newline;
 }
 
@@ -223,7 +221,7 @@ void Buffer::SaveAs(const std::filesystem::path& path) {
     }
 
     //写整个缓冲区成功后, 清除修改状态.
-    modified_ = false;
+    saved_revision_ = revision_;
 }
 
 void Buffer::SetLine(std::size_t row, std::string value) {
@@ -234,7 +232,7 @@ void Buffer::SetLine(std::size_t row, std::string value) {
     lines_[row] = std::move(value);
     //只要调用了 SetLine, 就视为一次编辑.
     //例如 r 把字符替换成原本相同的字符, 按课程规则仍应建立修改.
-    modified_ = true;
+    MarkEdited();
 }
 
 void Buffer::EraseLine(std::size_t row) {
@@ -243,7 +241,10 @@ void Buffer::EraseLine(std::size_t row) {
     }
     if(lines_.size() == 1){
         for(MarkEntry& mark: marks_) mark.valid = false;
-        lines_[0].clear();
+        if (!lines_[0].empty()) {
+            lines_[0].clear();
+            MarkEdited();
+        }
         return;
     }
     for(MarkEntry& mark: marks_){
@@ -254,7 +255,7 @@ void Buffer::EraseLine(std::size_t row) {
     }
     lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(row));
 
-    modified_ = true;
+    MarkEdited();
 }
 
 void Buffer::InsertLine(std::size_t row, std::string value) {
@@ -269,7 +270,7 @@ void Buffer::InsertLine(std::size_t row, std::string value) {
     
     lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(row),
                   std::move(value));
-    modified_ = true;
+    MarkEdited();
 }
 
 bool Buffer::ShouldWriteTrailingNewline() const {
@@ -292,10 +293,10 @@ bool Buffer::ShouldWriteTrailingNewline() const {
          应写出一个空文件, 而不是包含一个换行的文件.
     */
     if (lines_.size() == 1 && lines_[0].empty()) {
-        return !modified_ && had_trailing_newline_;
+        return !IsModified() && had_trailing_newline_;
     }
 
-    return modified_ || had_trailing_newline_;
+    return IsModified() || had_trailing_newline_;
 }
 
 void Buffer::WriteTo(const std::filesystem::path& path,

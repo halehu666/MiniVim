@@ -11,11 +11,13 @@ namespace sjtu {
 namespace {
 
 void AppendClearedLine(std::string& frame, std::string_view contents, std::size_t width, bool newline) {
-    //追加不超过width列的显示内容,再用ESC[K清除这一行余下的旧内容
+    // 写满一行时光标仍在最后一格，此时再清行会抹掉最后一个字符。
     //需要换行时同时输出回车和换行,因为raw模式关闭了终端的自动输出转换
     //你在生成帧的时候生成每一行都应该调用这个函数
     frame.append(contents.substr(0, width));
-    frame += "\x1b[K";
+    if (contents.size() < width) {
+        frame += "\x1b[K";
+    }
     if (newline) {
         frame += "\r\n";
     }
@@ -108,16 +110,17 @@ std::string VisualContent(std::string_view line, std::size_t left,
     for (std::size_t i = begin; i < finish; ++i) {
         const bool highlighted = selected[i] != 0;
         if (highlighted && !active) {
-            result += "\x1b[7m";
+            // 直接指定前景色和背景色，终端采样时不依赖反显属性。
+            result += "\x1b[38;2;0;0;0m\x1b[48;2;240;240;240m";
             active = true;
         } else if (!highlighted && active) {
-            result += "\x1b[27m";
+            result += "\x1b[0m";
             active = false;
         }
         result.push_back(expanded[i]);
     }
     if (active) {
-        result += "\x1b[27m";
+        result += "\x1b[0m";
     }
     return result;
 }
@@ -214,14 +217,11 @@ std::string Renderer::Render(const Buffer& buffer, const Window& window, const R
                                         sel_end);
             }
 
-            if (width <= number_gutter) {
-                frame.append(gutter.substr(0, width));
-                frame += "\x1b[K\r\n";
-            } else {
-                frame += gutter;
-                frame += content;
-                frame += "\x1b[K\r\n";
-            }
+            // 高亮控制序列不占屏幕列，先在行首清除上帧内容。
+            frame += "\x1b[K";
+            frame.append(gutter.substr(0, width));
+            frame += content;
+            frame += "\r\n";
             continue;
         }
 
@@ -273,10 +273,10 @@ std::string Renderer::Render(const Buffer& buffer, const Window& window, const R
             //Tab 字符占据多列时, 光标显示在 Tab 的最后一列.
             render_column = NextScreenColumn(render_column, '\t') - 1;
         }
-        int tmp = static_cast<int>(render_column);
-        if(tmp >= viewport.left_)
-        cursor_column = number_gutter + (tmp - viewport.left_) + 1;
-        else cursor_column = number_gutter + 1;
+        cursor_column = number_gutter + 1;
+        if (render_column >= viewport.left_) {
+            cursor_column += render_column - viewport.left_;
+        }
     }
     //计算cursor_row和cursor_column即可    
 

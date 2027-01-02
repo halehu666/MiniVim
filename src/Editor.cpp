@@ -12,6 +12,16 @@
 
 namespace sjtu {
 
+//一次操作的范围. start 是文本顺序中较早的位置, end 是较晚的位置.
+struct TextRange {
+    Position start;
+    Position end;
+    bool linewise{false};
+    bool inclusive{false};
+    //只有 Visual 选中的行尾新行单元才允许把 newline 算进范围.
+    bool end_newline_allowed{false};
+};
+
 namespace {
 
 //去掉字符串两端的空格和 Tab. 全部是空白时返回空字符串.
@@ -26,7 +36,7 @@ std::string Trim(std::string value) {
 }
 
 //判断是否为ASCII可打印字符,Tab由插入模式另外处理
-bool IsPrintable(char value) { return value >= 0x20U && value < 0x7FU; }
+bool IsPrintable(char value) { return value >= 0x20 && value < 0x7F; }
 
 //判断 input 是不是 full 的非空前缀.
 //用于实现 :w/:write、:q/:quit、:e/:edit 的缩写:
@@ -63,16 +73,6 @@ std::size_t FirstNonBlankColumn(const std::string& line) {
     }
     return column == line.size() ? line.size() - 1 : column;
 }
-
-//一次操作的范围. start 是文本顺序中较早的位置, end 是较晚的位置.
-struct TextRange {
-    Position start;
-    Position end;
-    bool linewise{false};
-    bool inclusive{false};
-    //只有 Visual 选中的行尾新行单元才允许把 newline 算进范围.
-    bool end_newline_allowed{false};
-};
 
 //字符级范围右端点的"后一个位置"(用于 substr 和删除).
 std::size_t RangeEndColumn(const Buffer& buffer, const TextRange& range) {
@@ -643,8 +643,23 @@ std::optional<TextRange> FindTextObjectRange(const Buffer& buffer,
             return std::nullopt;
         }
         TextRange range;
-        range.start = {origin.row_, inner ? left + 1 : left};
-        range.end = {origin.row_, inner ? right - 1 : right};
+        if (inner) {
+            ++left;
+            --right;
+        } else {
+            // 外层引号对象优先包含尾随空白，没有时改为包含前导空白。
+            const std::size_t closing_quote = right;
+            while (right + 1 < line.size() && IsBlankChar(line[right + 1])) {
+                ++right;
+            }
+            if (right == closing_quote) {
+                while (left > 0 && IsBlankChar(line[left - 1])) {
+                    --left;
+                }
+            }
+        }
+        range.start = {origin.row_, left};
+        range.end = {origin.row_, right};
         range.inclusive = true;
         return range;
     }
@@ -726,20 +741,6 @@ bool IsRepeatableModification(ActionKind kind) {
     }
 }
 
-//i/I/a/A/o/O 对应的插入命令字符.
-char InsertCommandForAction(ActionKind kind) {
-    switch (kind) {
-    case ActionKind::InsertBefore: return 'i';
-    case ActionKind::InsertAfter: return 'a';
-    case ActionKind::InsertAtFirstNonBlank: return 'I';
-    case ActionKind::InsertAtLineEnd: return 'A';
-    case ActionKind::OpenLineBelow: return 'o';
-    case ActionKind::OpenLineAbove: return 'O';
-    default: return 0;
-    }
-}
-
-//把寄存器里的宏文本解码回按键序列.
 std::vector<KeyEvent> DecodeMacroKeys(const std::string& text) {
     std::vector<KeyEvent> keys;
     for (char value : text) {
@@ -829,49 +830,30 @@ void Editor::ProcessKey(KeyEvent key) {
         RecordMacroKey(key);
     }
 
-    //每次进入 Normal 命令起点时, 结算上一条修改并开始新的 undo 快照.
-    if (mode_ == Mode::Normal && normal_parser_.IsIdle()) {
-        if (have_pending_snapshot_) {
-            Snapshot current = CaptureSnapshot();
-            if (current.lines != pending_snapshot_.lines) {
-                UpdateLineUndo(pending_snapshot_, current);
-                undo_stack_.push_back(pending_snapshot_);
-                redo_stack_.clear();
-            }
-            pending_snapshot_ = std::move(current);
-        } else {
-            pending_snapshot_ = CaptureSnapshot();
-            have_pending_snapshot_ = true;
-        }
-    }
-
     if (mode_ == Mode::Search) {
         HandleSearch(key);
-        return;
-    }
-    if (mode_ == Mode::CommandLine) {
+    } else if (mode_ == Mode::CommandLine) {
         HandleCommandLine(key);
-        return;
-    }
-    if (mode_ == Mode::Insert) {
+    } else if (mode_ == Mode::Insert) {
         HandleInsert(key);
-        return;
-    }
-    if (mode_ == Mode::Visual) {
+    } else if (mode_ == Mode::Visual) {
         HandleVisual(key);
-        return;
+    } else {
+        message_.clear();
+        Execute(normal_parser_.Feed(key));
     }
 
-    //Normal 模式下,每次按键都清除上一次的提示信息.
-    //例如上次 :q 失败提示"有修改",按下一个键后提示消失.
-    message_.clear();
-    Execute(normal_parser_.Feed(key));
+    // c 和 i 等命令要等到退出 Insert 后才能判断是否真正改变了文本。
+    if (mode_ == Mode::Normal && pending_edit_) {
+        FinishEdit();
+    }
 }
 
 void Editor::Execute(const EditorAction& action) {
-    //记录最近一次修改, 供 . 使用. . 自己不再覆盖该记录.
-    if (action.kind_ != ActionKind::Repeat) {
-        SaveRepeatState(action);
+    if (IsInsertCommandAction(action.kind_) ||
+        IsRepeatableModification(action.kind_) ||
+        action.kind_ == ActionKind::Change || action.kind_ == ActionKind::ChangeLine) {
+        BeginEdit(action);
     }
 
     //根据Action的种类调用对应模块
@@ -978,7 +960,7 @@ void Editor::Execute(const EditorAction& action) {
         return;
 
     case ActionKind::Undo:
-        PerformUndo();
+        RestoreHistory(action.count_, false);
         return;
 
     case ActionKind::UndoLine:
@@ -986,7 +968,7 @@ void Editor::Execute(const EditorAction& action) {
         return;
 
     case ActionKind::Redo:
-        PerformRedo();
+        RestoreHistory(action.count_, true);
         return;
 
     case ActionKind::VisualChar:
@@ -1075,14 +1057,14 @@ void Editor::Execute(const EditorAction& action) {
         //普通搜索, 不是 d/c/y 的 motion.
         operator_search_pending_ = false;
         operator_search_register_.reset();
-        StartSearch(false);
+        StartSearch(false, action.count_);
         return;
 
     case ActionKind::EnterSearchBackward:
         //普通搜索, 不是 d/c/y 的 motion.
         operator_search_pending_ = false;
         operator_search_register_.reset();
-        StartSearch(true);
+        StartSearch(true, action.count_);
         return;
 
     case ActionKind::SearchNext:
@@ -1195,6 +1177,9 @@ void Editor::EnterInsert(Position position, char command, std::size_t count) {
     //切换到Insert模式,设置插入位置并清除旧提示;允许光标停在行尾字符之后
     mode_ = Mode::Insert;
     window_.SetCursor(buffer_, position, true);
+    if (command == 'i' || command == 'a' || command == 'I' || command == 'A') {
+        pending_edit_->before.cursor = position;
+    }
     message_.clear();
 
     //只有 i/I/a/A/o/O 需要记录 session 以支持 count.
@@ -1245,237 +1230,129 @@ void Editor::LeaveInsert() {
         return;
     }
 
-    //结束第一遍 session, 保存重复所需信息.
+    // 保存第一遍的输入。重放时 EnterInsert 会重置当前 session。
     const char command = insert_command_;
     const std::size_t count = insert_count_;
-    const std::vector<KeyEvent> keys = insert_keys_;
-
-    //记录插入内容, 供 . 重复插入/修改命令时重放.
-    if (repeat_kind_ == RepeatKind::Insert ||
-        (repeat_kind_ == RepeatKind::Visual && repeat_visual_op_ == 'c')) {
-        last_insert_keys_ = keys;
-    }
-
+    pending_edit_->change.keys = std::move(insert_keys_);
     insert_recording_ = false;
     insert_command_ = 0;
     insert_count_ = 1;
-    insert_keys_.clear();
 
     if (count > 1) {
-        RepeatInsertSessions(command, keys, count - 1);
-    }
-}
-
-void Editor::SaveRepeatState(const EditorAction& action) {
-    if (IsInsertCommandAction(action.kind_) ||
-        action.kind_ == ActionKind::Change ||
-        action.kind_ == ActionKind::ChangeLine) {
-        last_change_ = action;
-        repeat_kind_ = RepeatKind::Insert;
-        last_insert_keys_.clear();
-        return;
-    }
-    if (IsRepeatableModification(action.kind_)) {
-        last_change_ = action;
-        repeat_kind_ = RepeatKind::Action;
+        RepeatInsertSessions(command, pending_edit_->change.keys, count - 1);
     }
 }
 
 void Editor::RepeatLastChange(std::size_t count, bool has_count) {
-    if (!last_change_.has_value()) {
+    if (!last_change_) {
         return;
     }
 
-    if (repeat_kind_ == RepeatKind::Insert) {
-        const EditorAction original = *last_change_;
-        const std::vector<KeyEvent> keys = last_insert_keys_;
-
-        if (!IsInsertCommandAction(original.kind_)) {
-            // c / cc / C: 重做修改动作, 再重放 Insert 内容.
-            EditorAction first = original;
-            if (has_count) {
-                first.count_ = count;
-                first.has_count_ = true;
-            }
-            Execute(first);
-            for (const KeyEvent& key : keys) {
-                HandleInsert(key);
-            }
-            LeaveInsert();
-            last_change_ = original;
-            repeat_kind_ = RepeatKind::Insert;
-            last_insert_keys_ = keys;
-            return;
+    // 重用普通命令的入口，让原命令自己处理 count、插入重放和失败条件。
+    const RepeatRecord& record = *last_change_;
+    if (record.visual_op != 0) {
+        EnterVisualExact(record.linewise, has_count ? count : record.visual_size);
+        ApplyVisualOperator(record.visual_op);
+    } else {
+        EditorAction action = record.action;
+        if (has_count) {
+            action.count_ = count;
+            action.has_count_ = true;
         }
+        Execute(action);
+        if (mode_ == Mode::Search) {
+            command_ = record.search;
+            ExecuteSearch();
+        }
+    }
 
-        const char command = InsertCommandForAction(original.kind_);
-        const std::size_t repeat_count =
-            has_count ? count : original.count_;
-
-        //先执行第一遍插入命令, 再重放输入内容.
-        EditorAction first = original;
-        first.count_ = 1;
-        first.has_count_ = false;
-        Execute(first);
-        for (const KeyEvent& key : keys) {
+    // 失败的 c 不会进入 Insert，不能把上一次的按键直接写入正文。
+    if (mode_ == Mode::Insert) {
+        for (const KeyEvent& key : record.keys) {
             HandleInsert(key);
         }
         LeaveInsert();
+    }
+}
 
-        //count 大于 1 时, 继续重复剩余 session.
-        if (repeat_count > 1) {
-            RepeatInsertSessions(command, keys, repeat_count - 1);
+void Editor::BeginEdit(const EditorAction& action) {
+    pending_edit_.emplace();
+    pending_edit_->before = {buffer_.SnapshotLines(), window_.GetCursor(),
+                             buffer_.Revision()};
+    pending_edit_->change.action = action;
+}
+
+void Editor::FinishEdit() {
+    PendingEdit edit = std::move(*pending_edit_);
+    pending_edit_.reset();
+    Snapshot& before = edit.before;
+    if (before.revision == buffer_.Revision()) {
+        return;
+    }
+
+    // U 自己交换行快照，不要覆盖它为下一次 U 保存的内容。
+    if (edit.change.action.kind_ != ActionKind::UndoLine) {
+        if (before.lines.size() != buffer_.GetLineCount()) {
+            line_undo_.reset();
+        } else if (!line_undo_ || line_undo_->cursor.row_ != before.cursor.row_) {
+            line_undo_ = LineSnapshot{before.cursor, before.lines[before.cursor.row_]};
         }
-
-        //恢复原始记录, 保证再次按 . 仍然使用同一个 count.
-        last_change_ = original;
-        repeat_kind_ = RepeatKind::Insert;
-        last_insert_keys_ = keys;
-        return;
-    }
-
-    if (repeat_kind_ == RepeatKind::Visual) {
-        const char op = repeat_visual_op_;
-        const bool linewise = repeat_visual_linewise_;
-        const std::size_t size = has_count ? count : repeat_visual_size_;
-        const std::vector<KeyEvent> keys = last_insert_keys_;
-
-        EnterVisualExact(linewise, size);
-        ApplyVisualOperator(op);
-        if (op == 'c') {
-            for (const KeyEvent& key : keys) {
-                HandleInsert(key);
-            }
-            LeaveInsert();
-        }
-
-        repeat_kind_ = RepeatKind::Visual;
-        repeat_visual_op_ = op;
-        repeat_visual_linewise_ = linewise;
-        repeat_visual_size_ = size;
-        last_insert_keys_ = keys;
-        return;
-    }
-
-    //普通修改命令: 直接重新执行保存的 Action.
-    EditorAction copy = *last_change_;
-    if (has_count) {
-        copy.count_ = count;
-        copy.has_count_ = true;
-    }
-    Execute(copy);
-}
-
-Editor::Snapshot Editor::CaptureSnapshot() const {
-    return Snapshot{buffer_.SnapshotLines(), window_.GetCursor(),
-                    buffer_.IsModified()};
-}
-
-void Editor::PerformUndo() {
-    if (undo_stack_.empty()) {
-        have_pending_snapshot_ = false;
-        return;
-    }
-    if (!have_pending_snapshot_) {
-        pending_snapshot_ = CaptureSnapshot();
-        have_pending_snapshot_ = true;
-    }
-
-    redo_stack_.push_back(pending_snapshot_);
-    Snapshot state = undo_stack_.back();
-    undo_stack_.pop_back();
-    buffer_.RestoreLines(state.lines);
-    buffer_.SetModified(state.modified);
-    window_.SetCursor(buffer_, state.cursor, false);
-    have_pending_snapshot_ = false;
-}
-
-void Editor::PerformRedo() {
-    if (redo_stack_.empty()) {
-        have_pending_snapshot_ = false;
-        return;
-    }
-    if (!have_pending_snapshot_) {
-        pending_snapshot_ = CaptureSnapshot();
-        have_pending_snapshot_ = true;
-    }
-
-    undo_stack_.push_back(pending_snapshot_);
-    Snapshot state = redo_stack_.back();
-    redo_stack_.pop_back();
-    buffer_.RestoreLines(state.lines);
-    buffer_.SetModified(state.modified);
-    window_.SetCursor(buffer_, state.cursor, false);
-    have_pending_snapshot_ = false;
-}
-
-void Editor::UpdateLineUndo(const Snapshot& before, const Snapshot& after) {
-    if (before.lines.size() != after.lines.size()) {
-        line_undo_.clear();
-        return;
-    }
-    for (std::size_t row = 0; row < before.lines.size(); ++row) {
-        if (before.lines[row] != after.lines[row] &&
-            line_undo_.find(row) == line_undo_.end()) {
-            line_undo_[row] = before.lines[row];
+        // 同字符替换、输入后退格等仍可撤销，但不应替换 . 的记录。
+        if (!buffer_.HasSameText(before.lines)) {
+            last_change_ = std::move(edit.change);
         }
     }
+    // 包括嵌套调用在内，整次宏回放保留第一条有效修改的恢复位置。
+    if (!replaying_macro_ || !macro_has_edit_) {
+        undo_stack_.push_back(std::move(before));
+    }
+    macro_has_edit_ = replaying_macro_;
+    redo_stack_.clear();
+}
+
+void Editor::RestoreHistory(std::size_t count, bool redo) {
+    auto& from = redo ? redo_stack_ : undo_stack_;
+    auto& to = redo ? undo_stack_ : redo_stack_;
+    Position cursor = window_.GetCursor();
+    macro_has_edit_ = false;
+    while (count > 0 && !from.empty()) {
+        Snapshot& state = from.back();
+        // 两个方向共用该次编辑的起点，在目标文本中再做光标钳制。
+        cursor = state.cursor;
+        to.push_back({buffer_.SnapshotLines(), cursor, buffer_.Revision()});
+        buffer_.RestoreLines(std::move(state.lines), state.revision);
+        from.pop_back();
+        --count;
+    }
+    window_.SetCursor(buffer_, cursor, false);
 }
 
 void Editor::PerformLineUndo() {
-    if (line_undo_.empty()) {
+    const Position current = window_.GetCursor();
+    if (!line_undo_ || line_undo_->cursor.row_ >= buffer_.GetLineCount()) {
+        window_.SetCursor(buffer_, current, false);
         return;
     }
-    auto it = line_undo_.find(window_.GetCursor().row_);
-    if (it == line_undo_.end() || it->first >= buffer_.GetLineCount()) {
-        return;
+    const Position target = line_undo_->cursor;
+    BeginEdit({ActionKind::UndoLine});
+    pending_edit_->before.cursor = target;
+    std::string saved = std::move(line_undo_->text);
+    line_undo_->text = buffer_.GetLineAt(target.row_);
+    if (current.row_ == target.row_) {
+        line_undo_->cursor.column_ = current.column_;
     }
-    buffer_.SetLine(it->first, it->second);
-    line_undo_.erase(it);
-    window_.SetCursor(buffer_, window_.GetCursor(), false);
+    buffer_.SetLine(target.row_, std::move(saved));
+    window_.SetCursor(buffer_, target, false);
 }
 
 // ===================== Visual 模式 =====================
 
 void Editor::EnterVisual(bool linewise, std::size_t count, bool has_count) {
-    const Position cursor = window_.GetCursor();
-    bool use_linewise = linewise;
-    std::size_t total = has_count ? count : 1;
-
     if (has_count && visual_has_last_) {
-        use_linewise = visual_last_linewise_;
-        total = visual_last_size_ * count;
+        EnterVisualExact(visual_last_linewise_, visual_last_size_ * count);
+    } else {
+        EnterVisualExact(linewise, has_count ? count : 1);
     }
-    total = std::max<std::size_t>(total, 1);
-
-    visual_linewise_ = use_linewise;
-    visual_anchor_ = cursor;
-    visual_count_ = 0;
-    visual_g_pending_ = false;
-
-    const std::string& start_line = buffer_.GetLineAt(cursor.row_);
-    const std::size_t start_want =
-        BufferColumnToRenderColumn(
-            start_line, std::min(cursor.column_, start_line.size()));
-    visual_want_ = start_want;
-    visual_want_eol_ = false;
-
-    //用正常 motion 扩展选区, 这样 count 和 curswant 的行为一致.
-    if (total > 1) {
-        if (use_linewise) {
-            window_.ApplyMotion(buffer_, Motion::Down, total - 1, true);
-            visual_want_ = start_want;
-        } else {
-            window_.ApplyMotion(buffer_, Motion::Right, total - 1, true);
-            const Position pos = window_.GetCursor();
-            const std::string& line = buffer_.GetLineAt(pos.row_);
-            visual_want_ =
-                BufferColumnToRenderColumn(line,
-                                           std::min(pos.column_, line.size()));
-        }
-    }
-    mode_ = Mode::Visual;
-    message_.clear();
 }
 
 void Editor::EnterVisualExact(bool linewise, std::size_t size) {
@@ -1562,12 +1439,12 @@ void Editor::ApplyVisualOperator(char op) {
     }
     UpdateVisualLast();
 
-    if (op == 'd' || op == 'c' || op == '~' || op == '<' || op == '>') {
-        repeat_kind_ = RepeatKind::Visual;
-        repeat_visual_op_ = op;
-        repeat_visual_linewise_ = visual_linewise_;
-        repeat_visual_size_ = visual_last_size_;
-        last_insert_keys_.clear();
+    if (op != 'y') {
+        BeginEdit({});
+        pending_edit_->before.cursor = visual_linewise_ ? Position{start.row_, 0} : start;
+        pending_edit_->change.visual_op = op;
+        pending_edit_->change.linewise = visual_linewise_;
+        pending_edit_->change.visual_size = visual_last_size_;
     }
 
     TextRange range;
@@ -1650,9 +1527,9 @@ void Editor::ApplyVisualOperator(char op) {
         }
         if (op == 'c') {
             target = {text, true};
+            LeaveVisual();
             const Position next =
                 ChangeLineRange(buffer_, range.start.row_, range.end.row_);
-            LeaveVisual();
             EnterInsert(next);
             return;
         }
@@ -1679,14 +1556,14 @@ void Editor::ApplyVisualOperator(char op) {
         return;
     }
     if (op == 'c') {
+        // 删除跨行选区会使活动端所在行失效，先退出 Visual。
+        LeaveVisual();
         if (!empty) {
             const std::string text = ExtractRangeText(buffer_, range);
             target = {text, false};
             DeleteCharRange(buffer_, range);
         }
-        const Position position = range.start;
-        LeaveVisual();
-        EnterInsert(position);
+        EnterInsert(range.start);
         return;
     }
     LeaveVisual();
@@ -1993,7 +1870,7 @@ void Editor::ReplaceCharacter(char value, std::size_t count) {
     - 从光标开始替换当前行内 count 个字符;
     - 可用字符数少于 count 时整条命令失败, 文本、光标、curswant 都不变;
     - 成功后光标停在最后一个被替换的字符上, 并更新 curswant;
-    - 即使替换成原字符, 也算一次编辑(SetLine 会设置 modified_);
+    - 即使替换成原字符, 也算一次编辑(SetLine 会更新版本号);
     - r 不写 register, 也不是 operator.
 
     例子1: 行内容 "abcdef", 光标在 'c'(下标2)
@@ -2100,6 +1977,7 @@ void Editor::DeleteCharacterBefore(std::size_t count, std::optional<char> reg) {
     }
 
     const std::size_t start = pos.column_ - deleted;
+    pending_edit_->before.cursor = {pos.row_, start};
     StoreRegister(reg, {line.substr(start, deleted), false});
 
     line.erase(start, deleted);
@@ -2157,7 +2035,7 @@ void Editor::ToggleCase(std::size_t count) {
         //其他字符保持不变,但循环仍然消耗计数.
     }
 
-    //只有真的翻转了字母才修改 Buffer 并设置 modified_.
+    //只有真的翻转了字母才修改 Buffer 并更新版本号.
     //如果全是标点/数字,文本内容不变,不算文本修改.
     if (changed) {
         buffer_.SetLine(pos.row_, std::move(line));
@@ -2178,7 +2056,6 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
                              std::optional<Position> forced_target) {
     const Position origin = window_.GetCursor();
     const std::size_t line_count = buffer_.GetLineCount();
-    RegisterEntry& target_register = RegisterFor(reg);
 
     // cw/cW: 光标在非空白字符上时, 等价于 ce/cE.
     if (kind == ActionKind::Change &&
@@ -2218,7 +2095,7 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
         operator_search_count_ = count;
         operator_search_has_count_ = has_count;
         operator_search_register_ = reg;
-        StartSearch(motion == Motion::SearchBackward);
+        StartSearch(motion == Motion::SearchBackward, count);
         return;
     } else if (motion == Motion::SearchNext ||
                motion == Motion::SearchPrevious) {
@@ -2302,9 +2179,27 @@ void Editor::ExecuteOperator(ActionKind kind, Motion motion,
 
     // ===== 缩进 operator =====
     if (kind == ActionKind::IndentLeft || kind == ActionKind::IndentRight) {
+        pending_edit_->before.cursor = {range.start.row_, 0};
         ApplyIndentRange(buffer_, window_, range,
                          kind == ActionKind::IndentRight);
         return;
+    }
+
+    ApplyOperatorRange(kind, range, reg);
+}
+
+// 文本对象与普通 motion 使用相同的范围、寄存器和撤销规则。
+void Editor::ApplyOperatorRange(ActionKind kind, const TextRange& range,
+                                std::optional<char> reg) {
+    const Position origin = window_.GetCursor();
+    if (kind == ActionKind::Delete || kind == ActionKind::Change) {
+        if (range.linewise) {
+            if (kind == ActionKind::Change || range.start.row_ != origin.row_) {
+                pending_edit_->before.cursor = {range.start.row_, 0};
+            }
+        } else if (!RangeIsEmpty(buffer_, range)) {
+            pending_edit_->before.cursor = range.start;
+        }
     }
 
     // ===== 行级范围 =====
@@ -2372,59 +2267,9 @@ void Editor::ExecuteTextObjectOperator(ActionKind kind, char object,
     const Position origin = window_.GetCursor();
     const std::optional<TextRange> found =
         FindTextObjectRange(buffer_, origin, object, inner, count);
-    if (!found.has_value()) {
-        return;
+    if (found) {
+        ApplyOperatorRange(kind, *found, reg);
     }
-    TextRange range = *found;
-    RegisterEntry& target_register = RegisterFor(reg);
-
-    if (range.linewise) {
-        const std::string text = ExtractRangeText(buffer_, range);
-        if (kind == ActionKind::Delete) {
-            StoreRegister(reg, {text, true});
-            const Position next =
-                DeleteLineRange(buffer_, range.start.row_, range.end.row_);
-            window_.SetCursor(buffer_, next, false);
-            return;
-        }
-        if (kind == ActionKind::Change) {
-            StoreRegister(reg, {text, true});
-            const Position next =
-                ChangeLineRange(buffer_, range.start.row_, range.end.row_);
-            EnterInsert(next);
-            return;
-        }
-        StoreRegister(reg, {text, true});
-        window_.SetCursor(buffer_, range.start, false);
-        return;
-    }
-
-    const bool empty = RangeIsEmpty(buffer_, range);
-    if (kind == ActionKind::Delete) {
-        if (empty) {
-            return;
-        }
-        const std::string text = ExtractRangeText(buffer_, range);
-        StoreRegister(reg, {text, false});
-        DeleteCharRange(buffer_, range);
-        window_.SetCursor(buffer_, range.start, false);
-        return;
-    }
-    if (kind == ActionKind::Change) {
-        if (!empty) {
-            const std::string text = ExtractRangeText(buffer_, range);
-            StoreRegister(reg, {text, false});
-            DeleteCharRange(buffer_, range);
-        }
-        EnterInsert(empty ? origin : range.start);
-        return;
-    }
-    if (empty) {
-        return;
-    }
-    const std::string text = ExtractRangeText(buffer_, range);
-    StoreRegister(reg, {text, false});
-    window_.SetCursor(buffer_, range.start, false);
 }
 
 void Editor::ExecuteLineOperator(ActionKind kind, std::size_t count,
@@ -2432,7 +2277,6 @@ void Editor::ExecuteLineOperator(ActionKind kind, std::size_t count,
     const Position origin = window_.GetCursor();
     const std::size_t last =
         std::min(origin.row_ + count - 1, buffer_.GetLineCount() - 1);
-    RegisterEntry& target_register = RegisterFor(reg);
 
     TextRange range;
     range.start = origin;
@@ -2442,6 +2286,7 @@ void Editor::ExecuteLineOperator(ActionKind kind, std::size_t count,
     // ===== 缩进 doubled operator =====
     if (kind == ActionKind::IndentLeftLine ||
         kind == ActionKind::IndentRightLine) {
+        pending_edit_->before.cursor = {range.start.row_, 0};
         ApplyIndentRange(buffer_, window_, range,
                          kind == ActionKind::IndentRightLine);
         return;
@@ -2462,6 +2307,7 @@ void Editor::ExecuteLineOperator(ActionKind kind, std::size_t count,
         return;
     }
 
+    pending_edit_->before.cursor = {origin.row_, 0};
     const Position next = ChangeLineRange(buffer_, origin.row_, last);
     EnterInsert(next);
 }
@@ -2591,6 +2437,9 @@ void Editor::ExecuteMacro(char name, std::size_t count) {
 
     //回放期间不再把回放出来的按键写进当前录制中的宏.
     const bool previous = replaying_macro_;
+    if (!previous) {
+        macro_has_edit_ = false;
+    }
     replaying_macro_ = true;
     for (std::size_t repeat = 0; repeat < count && running_; ++repeat) {
         for (const KeyEvent& key : keys) {
@@ -2605,7 +2454,8 @@ void Editor::ExecuteMacro(char name, std::size_t count) {
 
 // ===================== 搜索 / ? n N =====================
 
-void Editor::StartSearch(bool backward) {
+void Editor::StartSearch(bool backward, std::size_t count) {
+    search_count_ = count;
     mode_ = Mode::Search;
     search_backward_ = backward;
     command_.clear();
@@ -2623,6 +2473,10 @@ void Editor::HandleSearch(KeyEvent key) {
     }
     if (key.code_ == KeyCode::Enter) {
         ExecuteSearch();
+        return;
+    }
+    if (key.code_ == KeyCode::Backspace && !command_.empty()) {
+        command_.pop_back();
         return;
     }
     // 搜索框只接受可打印 ASCII, 其余控制键忽略.
@@ -2666,11 +2520,14 @@ void Editor::ExecuteSearch() {
         if (!found.has_value()) {
             return;
         }
+        if (pending_edit_) {
+            pending_edit_->change.search = last_search_;
+        }
         ExecuteOperator(kind, motion, count, has_count, reg, found);
         return;
     }
 
-    PerformSearch(last_search_, backward, 1);
+    PerformSearch(last_search_, backward, search_count_);
 }
 
 std::optional<Position> Editor::FindSearchTarget(const std::string& query,
@@ -2783,6 +2640,7 @@ void Editor::ExecuteCommandLine() {
       没有 ! 时, 如果当前 Buffer 有未保存修改, :q/:e 会拒绝执行,
       防止用户不小心把改动丢掉. 加了 ! 就是明确表示"我知道, 丢就丢".
     */
+    macro_has_edit_ = false;
     std::string cmd = Trim(command_);
 
     //先退出命令行模式. 注意它会把 command_ 清空,所以要先保存到 cmd.
@@ -2826,6 +2684,12 @@ void Editor::ExecuteCommandLine() {
                    argument == "norelativenumber") {
             relativenumber_ = false;
         }
+        return;
+    }
+
+    // 文件命令最多接受一个不含空白的路径，不能把多个参数当作文件名。
+    if (argument.find_first_of(" \t") != std::string::npos) {
+        message_ = "E488: Trailing characters";
         return;
     }
 
@@ -2902,8 +2766,7 @@ void Editor::ExecuteCommandLine() {
         if (LoadBuffer(target)) {
             undo_stack_.clear();
             redo_stack_.clear();
-            line_undo_.clear();
-            have_pending_snapshot_ = false;
+            line_undo_.reset();
             message_ = "\"" + buffer_.GetDisplayName() + "\" loaded";
         }
         return;

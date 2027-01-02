@@ -15,7 +15,6 @@ Advanced 第一批补充:
 
 #include <array>
 #include <filesystem>
-#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -29,6 +28,8 @@ Advanced 第一批补充:
 
 
 namespace sjtu {
+
+struct TextRange;
 
 class Editor {
 
@@ -65,7 +66,6 @@ private:
     void RepeatInsertSessions(char command, const std::vector<KeyEvent>& keys,
                               std::size_t remaining);
     //. 重复上一次修改.
-    void SaveRepeatState(const EditorAction& action);
     void RepeatLastChange(std::size_t count, bool has_count);
 
     //ProcessKey的下属函数之一,Editor在CommandMode下对于KeyEvent的处理逻辑
@@ -75,7 +75,7 @@ private:
 
     // ===== 搜索 / ? n N =====
     //进入搜索输入模式, 在底部输入要查找的字面串.
-    void StartSearch(bool backward);
+    void StartSearch(bool backward, std::size_t count);
     //搜索输入模式中的按键处理: 可打印字符追加, Enter 执行, Esc 取消.
     void HandleSearch(KeyEvent key);
     //提交当前搜索框中的字符串.
@@ -113,6 +113,8 @@ private:
                          std::size_t count, bool has_count,
                          std::optional<char> reg = std::nullopt,
                          std::optional<Position> forced_target = std::nullopt);
+    void ApplyOperatorRange(ActionKind kind, const TextRange& range,
+                            std::optional<char> reg);
     //dd / cc / yy: 连续两次 operator, 范围是整行.
     void ExecuteLineOperator(ActionKind kind, std::size_t count,
                              std::optional<char> reg = std::nullopt);
@@ -165,6 +167,7 @@ private:
     bool relativenumber_{false};
 
     //搜索状态.
+    std::size_t search_count_{1};
     bool search_backward_{false};      //本次搜索输入的方向: false=向前, true=向后
     std::string last_search_;          //上一次提交的搜索串
     bool last_search_backward_{false}; //上一次搜索的方向
@@ -188,31 +191,38 @@ private:
     char last_recorded_register_{0};
     bool replaying_macro_{false};
 
-    //. 重复上一次修改所需状态.
-    enum class RepeatKind { None, Action, Insert, Visual };
-    std::optional<EditorAction> last_change_;
-    RepeatKind repeat_kind_{RepeatKind::None};
-    std::vector<KeyEvent> last_insert_keys_;
-    char repeat_visual_op_{0};
-    bool repeat_visual_linewise_{false};
-    std::size_t repeat_visual_size_{1};
-
-    //undo / redo. 每条记录保存整个文本和当时的光标.
+    // 一次完整命令只产生一条撤销记录。重复命令还要求文本有净变化。
+    struct RepeatRecord {
+        EditorAction action{};
+        std::vector<KeyEvent> keys;
+        std::string search;
+        char visual_op{0};
+        bool linewise{false};
+        std::size_t visual_size{1};
+    };
     struct Snapshot {
         std::vector<std::string> lines;
-        Position cursor{};
-        bool modified{false};
+        Position cursor;
+        std::size_t revision;
     };
-    Snapshot CaptureSnapshot() const;
-    void PerformUndo();
-    void PerformRedo();
+    struct PendingEdit {
+        Snapshot before;
+        RepeatRecord change;
+    };
+    struct LineSnapshot {
+        Position cursor;
+        std::string text;
+    };
+    void BeginEdit(const EditorAction& action);
+    void FinishEdit();
+    void RestoreHistory(std::size_t count, bool redo);
     void PerformLineUndo();
-    void UpdateLineUndo(const Snapshot& before, const Snapshot& after);
+    std::optional<RepeatRecord> last_change_;
+    std::optional<PendingEdit> pending_edit_;
     std::vector<Snapshot> undo_stack_;
     std::vector<Snapshot> redo_stack_;
-    bool have_pending_snapshot_{false};
-    Snapshot pending_snapshot_;
-    std::map<std::size_t, std::string> line_undo_;
+    std::optional<LineSnapshot> line_undo_;
+    bool macro_has_edit_{false};
 
     //Visual 模式状态.
     bool visual_linewise_{false};
